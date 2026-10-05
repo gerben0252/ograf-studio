@@ -69,6 +69,8 @@ export function Menubar({
   const hostDirty = useHostBridgeStore((state) => state.dirty);
   const hostSaving = useHostBridgeStore((state) => state.saving);
   const hostReadOnly = useHostBridgeStore((state) => state.readOnly);
+  const hostLiveData = useHostBridgeStore((state) => state.liveData);
+  const hostCompact = useHostBridgeStore((state) => state.compact);
 
   useEffect(() => {
     if (!editMenuOpen && !windowMenuOpen) return;
@@ -250,19 +252,23 @@ export function Menubar({
         <button type="button" onClick={handleNew}>
           New
         </button>
-        <button type="button" onClick={handleOpen}>
-          Open
-        </button>
-        <button type="button" onClick={() => setRemoteDialogOpen(true)}>
-          Open URL
-        </button>
-        <button
-          type="button"
-          onClick={handleImportOgraf}
-          title="Best-effort conversion from an OGraf .zip package or *.ograf.json manifest."
-        >
-          Import OGraf
-        </button>
+        {hostCompact ? null : (
+          <>
+            <button type="button" onClick={handleOpen}>
+              Open
+            </button>
+            <button type="button" onClick={() => setRemoteDialogOpen(true)}>
+              Open URL
+            </button>
+            <button
+              type="button"
+              onClick={handleImportOgraf}
+              title="Best-effort conversion from an OGraf .zip package or *.ograf.json manifest."
+            >
+              Import OGraf
+            </button>
+          </>
+        )}
         <button
           type="button"
           onClick={handleSave}
@@ -406,6 +412,16 @@ export function Menubar({
         <span className="menubar-agent-dot" />
         {agentActivity}
       </span>
+      {hostMode && hostLiveData ? (
+        <span
+          className="menubar-host-data"
+          role="status"
+          title="The canvas shows live values sent by the host instead of the field defaults. Saves and exports keep the defaults."
+        >
+          <span className="menubar-host-data-dot" aria-hidden="true" />
+          Live data from host
+        </span>
+      ) : null}
       {status && <span className="menubar-status">{status}</span>}
       {remoteDialogOpen && (
         <section

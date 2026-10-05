@@ -285,3 +285,10 @@
 .data-field-schema-node > .data-field-details {
   flex: 1 0 100%;
 }
+
+.data-panel-host-note {
+  margin-right: auto;
+  white-space: nowrap;
+  color: #ff8a80;
+  font-size: 11px;
+}

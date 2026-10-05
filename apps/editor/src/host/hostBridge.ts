@@ -13,6 +13,7 @@ import type { Project } from '@ograf-editor/scene-model';
 import { useProjectStore } from '../state/projectStore';
 import { useSelectionStore } from '../state/selectionStore';
 import { useTimelineStore } from '../state/timelineStore';
+import { useTestDataStore } from '../state/testDataStore';
 import { resetHistory } from '../state/historyStore';
 import { parseProjectSource } from '../state/fileIO';
 import { importOgrafFiles } from '../state/importOgraf';
@@ -20,6 +21,14 @@ import { buildCertifiedExportPackage } from '../state/exportPackage';
 import { certifyProject } from '../state/ografCompatibility';
 import { resolveHostBridgeConfig, type HostBridgeConfig } from './hostBridgeConfig';
 import { parseHostOpenSeek, resolveHostOpenFrame } from './hostOpenSeek';
+import {
+  buildHostFields,
+  describeHostData,
+  hostComposition,
+  hostValuesByFieldId,
+  mergeHostData,
+  type HostData,
+} from './hostPreviewData';
 
 export { normalizeHostOrigin, resolveHostBridgeConfig } from './hostBridgeConfig';
 export type { HostBridgeConfig, HostEnvironment } from './hostBridgeConfig';
@@ -27,6 +36,7 @@ export type { HostBridgeConfig, HostEnvironment } from './hostBridgeConfig';
 export const HOST_BRIDGE_VERSION = 1;
 export const HOST_MESSAGE_PREFIX = 'ograf-host:';
 export const HOST_AUTOSAVE_DELAY_MS = 2000;
+export const HOST_FIELDS_DELAY_MS = 300;
 export const HOST_CAPABILITIES = [
   'open-project',
   'open-package',
@@ -36,6 +46,8 @@ export const HOST_CAPABILITIES = [
   'dirty',
   'save-request',
   'export-files',
+  'preview-data',
+  'layout',
 ] as const;
 
 function currentHostBridgeConfig(): HostBridgeConfig | null {
@@ -67,6 +79,10 @@ interface HostBridgeState {
   dirty: boolean;
   readOnly: boolean;
   saving: boolean;
+  /** The canvas shows live data from the host (`ograf-host:data`) instead of field defaults. */
+  liveData: boolean;
+  /** `ograf-host:layout` compact: hide menubar items that duplicate the host's own UI. */
+  compact: boolean;
   setState: (patch: Partial<Omit<HostBridgeState, 'setState'>>) => void;
 }
 
@@ -74,6 +90,8 @@ export const useHostBridgeStore = create<HostBridgeState>((set) => ({
   dirty: false,
   readOnly: false,
   saving: false,
+  liveData: false,
+  compact: false,
   setState: (patch) => set(patch),
 }));
 
@@ -122,6 +140,10 @@ export function startHostBridge(config: HostBridgeConfig): () => void {
   let dirty = false;
   let readOnly = false;
   let autosaveTimer: number | undefined;
+  let fieldsTimer: number | undefined;
+  let lastFields: string | null = null;
+  let hostData: HostData | null = null;
+  let lastHostValues = 'null';
   let queue: Promise<void> = Promise.resolve();
 
   const setDirty = (next: boolean) => {
@@ -200,6 +222,60 @@ export function startHostBridge(config: HostBridgeConfig): () => void {
     }, HOST_AUTOSAVE_DELAY_MS);
   };
 
+  // Live preview data lives in the Data panel's test-value store, never in the project document.
+  const applyHostValues = () => {
+    const values = hostData
+      ? hostValuesByFieldId(useProjectStore.getState().project, hostData)
+      : null;
+    const signature = JSON.stringify(values);
+    if (signature === lastHostValues) return;
+    lastHostValues = signature;
+    useTestDataStore.getState().setHostValues(values);
+  };
+
+  const postFields = (force = false) => {
+    window.clearTimeout(fieldsTimer);
+    const fields = buildHostFields(hostComposition(useProjectStore.getState().project));
+    const signature = JSON.stringify(fields);
+    if (!force && signature === lastFields) return;
+    lastFields = signature;
+    post({ type: `${HOST_MESSAGE_PREFIX}fields`, fields });
+  };
+
+  const scheduleFields = () => {
+    window.clearTimeout(fieldsTimer);
+    fieldsTimer = window.setTimeout(() => {
+      if (disposed) return;
+      postFields();
+      applyHostValues(); // field keys or ids may have changed
+    }, HOST_FIELDS_DELAY_MS);
+  };
+
+  const applyData = (message: HostRequest) => {
+    const { requestId } = message;
+    try {
+      const incoming = mergeHostData(null, message.data);
+      hostData = incoming === null ? null : mergeHostData(hostData, incoming);
+      applyHostValues();
+      hostState({ liveData: hostData !== null });
+      post({
+        type: `${HOST_MESSAGE_PREFIX}data-applied`,
+        requestId,
+        ok: true,
+        ...describeHostData(hostComposition(useProjectStore.getState().project), incoming),
+      });
+    } catch (error) {
+      post({
+        type: `${HOST_MESSAGE_PREFIX}data-applied`,
+        requestId,
+        ok: false,
+        keys: [],
+        unknown: [],
+        error: errorMessage(error),
+      });
+    }
+  };
+
   const open = async (message: HostRequest) => {
     const { requestId } = message;
     try {
@@ -259,6 +335,8 @@ export function startHostBridge(config: HostBridgeConfig): () => void {
         frame,
         warnings,
       });
+      applyHostValues(); // keep live host data on the new document's fields
+      postFields(true);
     } catch (error) {
       post({
         type: `${HOST_MESSAGE_PREFIX}opened`,
@@ -340,6 +418,12 @@ export function startHostBridge(config: HostBridgeConfig): () => void {
       case 'export':
         void exportPackage(message);
         break;
+      case 'data':
+        applyData(message);
+        break;
+      case 'layout':
+        if (typeof message.compact === 'boolean') hostState({ compact: message.compact });
+        break;
       default:
         break;
     }
@@ -356,6 +440,7 @@ export function startHostBridge(config: HostBridgeConfig): () => void {
     if (loading || state.project === previous.project) return;
     setDirty(state.project !== baseline);
     scheduleAutosave();
+    scheduleFields();
   });
 
   activeSave = save;
@@ -370,6 +455,9 @@ export function startHostBridge(config: HostBridgeConfig): () => void {
   return () => {
     disposed = true;
     window.clearTimeout(autosaveTimer);
+    window.clearTimeout(fieldsTimer);
+    if (hostData) useTestDataStore.getState().setHostValues(null);
+    hostState({ liveData: false });
     unsubscribe();
     window.removeEventListener('message', onMessage);
     window.removeEventListener('keydown', onKeyDown);

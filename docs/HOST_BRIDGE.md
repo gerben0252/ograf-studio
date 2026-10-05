@@ -54,16 +54,19 @@ echoes it in the matching reply.
 
 ### Studio → host
 
-| `type`                | When                                                                 | Fields                                                                                                                                                                                |
-| --------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ograf-host:ready`    | Once at startup                                                      | `version: 1`, `capabilities: string[]`                                                                                                                                                |
-| `ograf-host:opened`   | Reply to `open`                                                      | `requestId`, `ok`, `name`, `projectId`, `mode` (`project` \| `embedded-project` \| `compiled-descriptor` \| `manifest-only`), `frame`, `warnings[]`, `error?`                         |
-| `ograf-host:save`     | Explicit save (Save button, Ctrl/Cmd+S, `save-request`) and autosave | `requestId?`, `reason` (`save` \| `autosave`), `ok`, `name`, `projectId`, `project` (the `.ogs` text), `thumbnail` (PNG data URL or `null`), `compatibility?`, `warnings[]`, `error?` |
-| `ograf-host:dirty`    | Whenever the unsaved state flips                                     | `dirty: boolean`                                                                                                                                                                      |
-| `ograf-host:exported` | Reply to `export`                                                    | `requestId`, `ok`, `name`, `profile`, `manifestPath`, `files`, `compatibility`, `error?`                                                                                              |
+| `type`                    | When                                                                       | Fields                                                                                                                                                                                |
+| ------------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ograf-host:ready`        | Once at startup                                                            | `version: 1`, `capabilities: string[]`                                                                                                                                                |
+| `ograf-host:opened`       | Reply to `open`                                                            | `requestId`, `ok`, `name`, `projectId`, `mode` (`project` \| `embedded-project` \| `compiled-descriptor` \| `manifest-only`), `frame`, `warnings[]`, `error?`                         |
+| `ograf-host:save`         | Explicit save (Save button, Ctrl/Cmd+S, `save-request`) and autosave       | `requestId?`, `reason` (`save` \| `autosave`), `ok`, `name`, `projectId`, `project` (the `.ogs` text), `thumbnail` (PNG data URL or `null`), `compatibility?`, `warnings[]`, `error?` |
+| `ograf-host:dirty`        | Whenever the unsaved state flips                                           | `dirty: boolean`                                                                                                                                                                      |
+| `ograf-host:exported`     | Reply to `export`                                                          | `requestId`, `ok`, `name`, `profile`, `manifestPath`, `files`, `compatibility`, `error?`                                                                                              |
+| `ograf-host:fields`       | After every successful `open`, and when the data schema or bindings change | `fields: [{ key, path?, type, title, required, bound, default? }]` (see [Live preview data](#live-preview-data))                                                                      |
+| `ograf-host:data-applied` | Reply to `data`                                                            | `requestId?`, `ok`, `keys: string[]`, `unknown: string[]`, `error?`                                                                                                                   |
 
 Capabilities in version 1: `open-project`, `open-package`, `save`, `autosave`, `thumbnail`, `dirty`,
-`save-request`, `export-files`.
+`save-request`, `export-files`, `preview-data` (`data`, `data-applied`, `fields`) and `layout`.
+Capabilities are additive; check for one before using the messages it names.
 
 - **Autosave** fires 2 seconds after the last project change, only when the project differs from
   what was last sent. It carries a thumbnail but skips OGraf certification.
@@ -81,6 +84,8 @@ Capabilities in version 1: `open-project`, `open-package`, `save`, `autosave`, `
 | `ograf-host:open`         | `requestId?`, `name?`, **either** `project` (`.ogs` text or parsed object) **or** `package: { files: { [path]: string \| ArrayBuffer \| Uint8Array } }`, `readOnly?`, `seek?` |
 | `ograf-host:save-request` | `requestId?` — forces an explicit save; Studio answers with `ograf-host:save`                                                                                                 |
 | `ograf-host:export`       | `requestId?`, `profile?` (`dual` default, `realtime`, `non-realtime`), `compositionId?` (main composition by default)                                                         |
+| `ograf-host:data`         | `requestId?`, `data` (object, or `null` to clear) — live preview values for the canvas (see [Live preview data](#live-preview-data))                                          |
+| `ograf-host:layout`       | `compact: boolean` — `true` hides Studio's **Open**, **Open URL** and **Import OGraf** menubar items                                                                          |
 
 - `open` replaces the current document without a confirmation prompt and resets undo history.
   `name`, when given, replaces the project's name.
@@ -99,6 +104,83 @@ Capabilities in version 1: `open-project`, `open-package`, `save`, `autosave`, `
   `<project id>.ograf.json`) and `main.js` as strings, binary resources (images, fonts, the
   `<id>_thumb.png` thumbnail) as `ArrayBuffer`s. It uses Studio's exporter and certification gate;
   a failing gate replies `ok: false` with the errors. No ZIP is involved.
+
+## Live preview data
+
+`ograf-host:data` drives the canvas with live values from the host, for example a court's running
+score, so the designer sees the graphic as it will look on air:
+
+```js
+studio.postMessage(
+  {
+    type: 'ograf-host:data',
+    requestId: 7,
+    data: {
+      home: { name: 'Amsterdam Lions', short: 'AMS', color: '#0e9f6e', score: 54 },
+      away: { name: 'Rotterdam Ravens', short: 'ROT', color: '#7c3aed', score: 49 },
+      clock: { text: '04:12', running: true },
+      period: 'Q3',
+    },
+  },
+  origin,
+);
+// <- { type: 'ograf-host:data-applied', requestId: 7, ok: true,
+//      keys: ['home', 'away', 'clock', 'period'], unknown: [] }
+```
+
+- **Display only.** The values override the Data panel's **Test Data (live preview)** values, the
+  same design-time layer a user edits by hand. They never change the fields' stored defaults or any
+  layer, so they do not mark the project dirty, do not trigger an autosave, are not in an explicit
+  save, an export or the thumbnail, and do not create undo entries.
+- **Merge.** Like OGraf `updateAction`: messages merge by top-level key into the active override;
+  a nested object replaces that key's previous object whole, so always send each top-level object
+  complete. A key whose value is `undefined` is removed from the override.
+- **`data: null`** clears the override; the canvas shows the template's own defaults (and any test
+  values the user typed) again.
+- **Cheap to repeat.** Send updates as often as about once per second. Studio re-renders the canvas
+  in place: no project reload, the playhead and the selection stay where they are, and an update
+  that changes no field the project has is ignored.
+- **Scope.** Keys are matched to data fields by `key` in every composition; `keys` and `unknown` in
+  the reply and the `fields` list describe the main composition (the one that is exported).
+- **Lifetime.** The override survives `open`: it is re-applied to the newly opened project's fields,
+  so switching templates does not flash defaults. It also follows schema edits (a renamed field
+  key picks the matching value up). Clear it with `data: null`.
+- While an override is active Studio shows **Live data from host** with a red dot in the menubar
+  status area and next to the Data panel's Test Data heading.
+- Invalid `data` (an array, a string, a missing field) replies `ok: false` with `error` and leaves
+  the current override untouched.
+
+`ograf-host:data-applied` reports, for the top-level keys of **that** message:
+
+- `keys`: keys the project has a field for **and** binds on at least one layer (or a runtime
+  collection);
+- `unknown`: keys the project has no data field for. Keys that have a field nobody binds are in
+  neither list (they are still applied, e.g. to the Data panel and the preview harness).
+
+`ograf-host:fields` describes the main composition's data schema so a host can show a field→value
+mapping. It is sent after every successful `open` (after `opened`) and, debounced by 300 ms, whenever
+the Data panel's fields or the layer bindings change in a way that alters the list:
+
+```js
+{
+  type: 'ograf-host:fields',
+  fields: [
+    { key: 'home', type: 'object', title: 'Home team', required: false, bound: true, default: { … } },
+    { key: 'home', path: 'home.score', type: 'integer', title: 'Score', required: false, bound: true, default: 0 },
+    { key: 'home', path: 'home.players', type: 'array', title: 'Players', required: false, bound: false, default: [] },
+    { key: 'home', path: 'home.players[].name', type: 'text', title: 'Name', required: false, bound: false },
+    { key: 'period', type: 'text', title: 'Period', required: false, bound: true, default: 'Q1' },
+    …
+  ],
+}
+```
+
+- One entry per top-level field (no `path`), then one per nested object property (`path` dotted
+  from the data root) and per property of an array's object items (`[]` marks the item).
+- `type` is the Studio field type (`text`, `integer`, `number`, `boolean`, `color`, `select`,
+  `image-url`, `object`, `array`, …); `title` is the field label, or the key when it has none.
+- `bound` is true when a layer binding reads that path, a part of it, or the object containing it.
+- `default` is the stored default for that path, when there is one.
 
 ## Minimal host
 

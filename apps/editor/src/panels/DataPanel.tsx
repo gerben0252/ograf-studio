@@ -15,6 +15,7 @@ import {
 import { compileCustomActions, compileDataSchema } from '@ograf-editor/codegen';
 import { useActiveComposition, useProjectStore } from '../state/projectStore';
 import { useTestDataStore, type TestValue } from '../state/testDataStore';
+import { useHostBridgeStore } from '../host/hostBridge';
 import { Panel } from './Panel';
 import { PaintEditor } from './PaintEditor';
 import './DataPanel.css';
@@ -82,6 +83,7 @@ export function DataPanel() {
   const testValues = useTestDataStore((s) => s.values);
   const setTestValue = useTestDataStore((s) => s.setValue);
   const resetTestData = useTestDataStore((s) => s.resetAll);
+  const hostLiveData = useHostBridgeStore((s) => s.liveData);
 
   const [addFieldType, setAddFieldType] = useState<FieldType>('text');
 
@@ -315,6 +317,14 @@ export function DataPanel() {
           <section className="data-panel-section">
             <div className="data-panel-section-header">
               <h3>Test Data (live preview)</h3>
+              {hostLiveData ? (
+                <span
+                  className="data-panel-host-note"
+                  title="Values sent by the embedding host override these test values on the canvas until the host clears them."
+                >
+                  Live data from host
+                </span>
+              ) : null}
               <button type="button" onClick={resetTestData}>
                 Reset to defaults
               </button>

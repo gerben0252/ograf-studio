@@ -183,6 +183,37 @@
   box-shadow: 0 0 0 2px rgb(75 215 139 / 15%);
 }
 
+.menubar-host-data {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 5px;
+  color: #ff8a80;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.menubar-host-data-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #ff5252;
+  box-shadow: 0 0 0 2px rgb(255 82 82 / 18%);
+  animation: menubar-host-data-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes menubar-host-data-pulse {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .menubar-host-data-dot {
+    animation: none;
+  }
+}
+
 .menubar-actions button {
   height: 32px;
   background: transparent;
