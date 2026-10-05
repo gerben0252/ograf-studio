@@ -12,12 +12,14 @@ import { getExportProfile, type ExportProfileMode } from '@ograf-editor/codegen'
 import type { Project } from '@ograf-editor/scene-model';
 import { useProjectStore } from '../state/projectStore';
 import { useSelectionStore } from '../state/selectionStore';
+import { useTimelineStore } from '../state/timelineStore';
 import { resetHistory } from '../state/historyStore';
 import { parseProjectSource } from '../state/fileIO';
 import { importOgrafFiles } from '../state/importOgraf';
 import { buildCertifiedExportPackage } from '../state/exportPackage';
 import { certifyProject } from '../state/ografCompatibility';
 import { resolveHostBridgeConfig, type HostBridgeConfig } from './hostBridgeConfig';
+import { parseHostOpenSeek, resolveHostOpenFrame } from './hostOpenSeek';
 
 export { normalizeHostOrigin, resolveHostBridgeConfig } from './hostBridgeConfig';
 export type { HostBridgeConfig, HostEnvironment } from './hostBridgeConfig';
@@ -201,6 +203,7 @@ export function startHostBridge(config: HostBridgeConfig): () => void {
   const open = async (message: HostRequest) => {
     const { requestId } = message;
     try {
+      const seek = parseHostOpenSeek(message.seek);
       let project: Project;
       let mode: string = 'project';
       let warnings: string[] = [];
@@ -236,6 +239,12 @@ export function startHostBridge(config: HostBridgeConfig): () => void {
       resetHistory();
       useSelectionStore.getState().select(null);
       baseline = lastSent = useProjectStore.getState().project;
+      // Frame 0 is usually before anything animates in; the Stage picks this playhead up when it
+      // rebuilds the timeline for the new composition.
+      const { activeCompositionId } = useProjectStore.getState();
+      const composition = baseline.compositions.find((item) => item.id === activeCompositionId);
+      const frame = composition ? resolveHostOpenFrame(composition, seek) : 0;
+      useTimelineStore.getState().setCurrentFrame(frame);
       readOnly = message.readOnly === true;
       hostState({ readOnly });
       dirty = true; // force a dirty:false notification for the freshly opened document
@@ -247,6 +256,7 @@ export function startHostBridge(config: HostBridgeConfig): () => void {
         name: baseline.name,
         projectId: baseline.id,
         mode,
+        frame,
         warnings,
       });
     } catch (error) {

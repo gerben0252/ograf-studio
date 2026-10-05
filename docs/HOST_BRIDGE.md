@@ -57,7 +57,7 @@ echoes it in the matching reply.
 | `type`                | When                                                                 | Fields                                                                                                                                                                                |
 | --------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `ograf-host:ready`    | Once at startup                                                      | `version: 1`, `capabilities: string[]`                                                                                                                                                |
-| `ograf-host:opened`   | Reply to `open`                                                      | `requestId`, `ok`, `name`, `projectId`, `mode` (`project` \| `embedded-project` \| `compiled-descriptor` \| `manifest-only`), `warnings[]`, `error?`                                  |
+| `ograf-host:opened`   | Reply to `open`                                                      | `requestId`, `ok`, `name`, `projectId`, `mode` (`project` \| `embedded-project` \| `compiled-descriptor` \| `manifest-only`), `frame`, `warnings[]`, `error?`                         |
 | `ograf-host:save`     | Explicit save (Save button, Ctrl/Cmd+S, `save-request`) and autosave | `requestId?`, `reason` (`save` \| `autosave`), `ok`, `name`, `projectId`, `project` (the `.ogs` text), `thumbnail` (PNG data URL or `null`), `compatibility?`, `warnings[]`, `error?` |
 | `ograf-host:dirty`    | Whenever the unsaved state flips                                     | `dirty: boolean`                                                                                                                                                                      |
 | `ograf-host:exported` | Reply to `export`                                                    | `requestId`, `ok`, `name`, `profile`, `manifestPath`, `files`, `compatibility`, `error?`                                                                                              |
@@ -76,11 +76,11 @@ Capabilities in version 1: `open-project`, `open-package`, `save`, `autosave`, `
 
 ### Host → Studio
 
-| `type`                    | Fields                                                                                                                                                               |
-| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ograf-host:open`         | `requestId?`, `name?`, **either** `project` (`.ogs` text or parsed object) **or** `package: { files: { [path]: string \| ArrayBuffer \| Uint8Array } }`, `readOnly?` |
-| `ograf-host:save-request` | `requestId?` — forces an explicit save; Studio answers with `ograf-host:save`                                                                                        |
-| `ograf-host:export`       | `requestId?`, `profile?` (`dual` default, `realtime`, `non-realtime`), `compositionId?` (main composition by default)                                                |
+| `type`                    | Fields                                                                                                                                                                        |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ograf-host:open`         | `requestId?`, `name?`, **either** `project` (`.ogs` text or parsed object) **or** `package: { files: { [path]: string \| ArrayBuffer \| Uint8Array } }`, `readOnly?`, `seek?` |
+| `ograf-host:save-request` | `requestId?` — forces an explicit save; Studio answers with `ograf-host:save`                                                                                                 |
+| `ograf-host:export`       | `requestId?`, `profile?` (`dual` default, `realtime`, `non-realtime`), `compositionId?` (main composition by default)                                                         |
 
 - `open` replaces the current document without a confirmation prompt and resets undo history.
   `name`, when given, replaces the project's name.
@@ -88,6 +88,11 @@ Capabilities in version 1: `open-project`, `open-package`, `save`, `autosave`, `
   resources). It goes through Studio's **Import OGraf** converter: exact when the package embeds
   `.ogs` source, otherwise a best-effort reconstruction (see the `mode` and `warnings` of the
   reply). Prefer storing and reopening the `.ogs` source.
+- `seek` sets where the playhead lands after opening: `"first-step"` (default) is the first Step
+  marker, the "on air" frame where animate-in graphics are visible (frame 0 when the main
+  composition has no Step); `"start"` is frame 0; a number is a frame, clamped to the composition.
+  An invalid `seek` fails the `open` before anything is replaced. The reply's `frame` is where the
+  playhead landed.
 - `readOnly: true` stops autosaves and makes explicit saves reply `ok: false`. Editing inside
   Studio is not locked.
 - `export` replies with the package as files: the manifest (`manifestPath`, named
