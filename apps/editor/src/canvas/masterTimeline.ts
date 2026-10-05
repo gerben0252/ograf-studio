@@ -1,5 +1,5 @@
 import type { Composition } from '@ograf-editor/scene-model';
-import { compileDescriptor } from '@ograf-editor/codegen';
+import { compileCanvasDescriptor } from './canvasCollections';
 import { buildRuntimeTimeline } from '@ograf-editor/ograf-runtime';
 import { previewBindingData } from '../state/dataBinding';
 import { useTestDataStore } from '../state/testDataStore';
@@ -20,9 +20,8 @@ export function buildMasterTimeline(
 ): ReturnType<typeof buildRuntimeTimeline> {
   // One compiler and one timeline interpreter now power both authoring and the exported graphic.
   // Guides are retained only for the editor canvas; export uses compileDescriptor's default.
-  return buildRuntimeTimeline(
-    compileDescriptor(composition, { includeGuides: true }),
-    layerRefs,
-    () => previewBindingData(composition.dataFields, useTestDataStore.getState().values),
+  // Runtime collections expand like on air, so the prototype and its ghost rows animate too.
+  return buildRuntimeTimeline(compileCanvasDescriptor(composition), layerRefs, () =>
+    previewBindingData(composition.dataFields, useTestDataStore.getState().values),
   );
 }

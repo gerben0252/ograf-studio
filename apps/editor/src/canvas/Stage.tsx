@@ -30,7 +30,12 @@ import {
 import { ContextMenu } from '../components/ContextMenu';
 import { useLayerClipboardStore } from '../state/layerClipboardStore';
 import { buildMasterTimeline } from './masterTimeline';
-import { compileDescriptor } from '@ograf-editor/codegen';
+import {
+  collectionGhostsByLayer,
+  compileCanvasDescriptor,
+  offsetPose,
+  type CollectionGhost,
+} from './canvasCollections';
 import {
   applyCompiledClipPaths,
   applyCompiledMasks,
@@ -643,8 +648,18 @@ export function Stage({ style }: { style?: CSSProperties }) {
     [composition.frameRate, shaderPreviewClock],
   );
   const maskTestValues = useTestDataStore((state) => state.values);
+  // Runtime collections render one row per preview item, as on air: the prototype is item 0 and
+  // the rest are read-only ghosts. The timeline is rebuilt when that set of rows changes.
+  const collectionGhosts = useMemo(
+    () => collectionGhostsByLayer(composition, maskTestValues),
+    [composition, maskTestValues],
+  );
+  const collectionGhostKey = [...collectionGhosts.values()]
+    .flat()
+    .map((ghost) => ghost.id)
+    .join('|');
   useEffect(() => {
-    const descriptor = compileDescriptor(composition, { includeGuides: true });
+    const descriptor = compileCanvasDescriptor(composition);
     const frame = useTimelineStore.getState().currentFrame;
     applyCompiledMasks(
       descriptor,
@@ -755,6 +770,8 @@ export function Stage({ style }: { style?: CSSProperties }) {
     };
   }, [
     composition,
+    // Ghost rows mount and unmount with the preview data; their nodes must join the timeline.
+    collectionGhostKey,
     setController,
     setCurrentFrame,
     setDurationFrames,
@@ -766,7 +783,7 @@ export function Stage({ style }: { style?: CSSProperties }) {
   // only the manually previewed layer. This keeps ticker crawls, pulses, and other ambient motion
   // aligned with exported playout while preserving the editable Stage DOM and visible Timeline.
   useEffect(() => {
-    const descriptor = compileDescriptor(composition, { includeGuides: true });
+    const descriptor = compileCanvasDescriptor(composition);
     const loopLayers = descriptor.layers.filter(
       (layer) => layer.loop || layer.lighting || layer.element.type === 'pattern',
     );
@@ -875,6 +892,54 @@ export function Stage({ style }: { style?: CSSProperties }) {
       moveableRef.current?.updateTarget();
     });
   }, [moveableTarget]);
+
+  // A ghost row: the prototype layer offset to its item, bound to that item's data. It is not
+  // selectable on its own; clicking it selects the prototype, whose edits every row follows.
+  const renderCollectionGhost = (ghost: CollectionGhost, frame: number) => {
+    const { prototype, offset } = ghost;
+    const parent = prototype.parentId
+      ? composition.layers.find(
+          (candidate) =>
+            candidate.id === prototype.parentId &&
+            candidate.clipChildren &&
+            composition.runtimeCollections.some(
+              (collection) =>
+                collection.id === ghost.collectionId &&
+                collection.prototypeLayerIds.includes(candidate.id),
+            ),
+        )
+      : undefined;
+    const pose = offsetPose(getLayerTransformAtFrame(prototype, frame), offset);
+    return (
+      <LayerNode
+        key={ghost.id}
+        layer={prototype}
+        pose={pose}
+        isSelected={false}
+        onSelect={(additive) => {
+          const selectionIds = selectionIdsForLayer(composition, prototype.id);
+          if (additive) toggleManyLayerSelection(selectionIds);
+          else if (!selectedLayerIds.includes(prototype.id)) selectMany(selectionIds);
+        }}
+        registerRef={getLayerRefCallback(ghost.id)}
+        assets={composition.assets}
+        dataFields={composition.dataFields}
+        clipPath={
+          parent
+            ? clipPathForParentBounds(
+                pose,
+                offsetPose(getLayerTransformAtFrame(parent, frame), offset),
+                parent.element.type === 'rectangle' ? parent.element.borderRadius : 0,
+              )
+            : undefined
+        }
+        compositionFrameRate={composition.frameRate}
+        shaderPreviewClock={shaderPreviewClock}
+        patterns={composition.patterns}
+        collectionItemIndex={ghost.index}
+      />
+    );
+  };
 
   return (
     <section className="canvas-stage" style={style}>
@@ -996,7 +1061,7 @@ export function Stage({ style }: { style?: CSSProperties }) {
                   select(null);
                 }}
               >
-                {composition.layers.map((layer) => {
+                {composition.layers.flatMap((layer) => {
                   const frame = useTimelineStore.getState().currentFrame;
                   const pose = getLayerTransformAtFrame(layer, frame);
                   const parent = layer.parentId
@@ -1011,7 +1076,7 @@ export function Stage({ style }: { style?: CSSProperties }) {
                         parent.element.type === 'rectangle' ? parent.element.borderRadius : 0,
                       )
                     : undefined;
-                  return (
+                  return [
                     <LayerNode
                       key={layer.id}
                       layer={
@@ -1044,8 +1109,11 @@ export function Stage({ style }: { style?: CSSProperties }) {
                       compositionFrameRate={composition.frameRate}
                       shaderPreviewClock={shaderPreviewClock}
                       patterns={composition.patterns}
-                    />
-                  );
+                    />,
+                    ...(collectionGhosts.get(layer.id) ?? []).map((ghost) =>
+                      renderCollectionGhost(ghost, frame),
+                    ),
+                  ];
                 })}
                 <CanvasLayoutOverlay composition={composition} zoom={zoom} />
               </div>

@@ -69,6 +69,8 @@ export function resolveEffectiveElement(
   assets: Asset[] = [],
   dataFields: FieldDefinition[] = [],
   patterns: TilingPattern[] = [],
+  /** Which array item a runtime-collection instance reads; the prototype (and any other layer) reads 0. */
+  itemIndex = 0,
 ): Element {
   const element = layer.bindings.reduce<Element>((resolved, binding) => {
     const hasTestValue = Object.prototype.hasOwnProperty.call(testValues, binding.fieldId);
@@ -77,7 +79,7 @@ export function resolveEffectiveElement(
       : dataFields.find((field) => field.id === binding.fieldId)?.defaultValue;
     const field = dataFields.find((candidate) => candidate.id === binding.fieldId);
     const itemValue =
-      field?.type === 'array' && Array.isArray(rootValue) ? rootValue[0] : rootValue;
+      field?.type === 'array' && Array.isArray(rootValue) ? rootValue[itemIndex] : rootValue;
     const value = valueAtSourcePath(itemValue, binding.sourcePath);
     if (value === undefined) return resolved;
     const mapped = binding.valueMap?.[String(value)] ?? value;
@@ -133,6 +135,7 @@ export function resolveEffectiveEffects(
   effects: LayerEffects,
   testValues: Record<string, TestValue>,
   dataFields: FieldDefinition[],
+  itemIndex = 0,
 ): LayerEffects {
   let resolved = effects;
   for (const binding of layer.bindings) {
@@ -146,7 +149,7 @@ export function resolveEffectiveEffects(
       ? testValues[binding.fieldId]
       : field?.defaultValue;
     const value = valueAtSourcePath(
-      field?.type === 'array' && Array.isArray(root) ? root[0] : root,
+      field?.type === 'array' && Array.isArray(root) ? root[itemIndex] : root,
       binding.sourcePath,
     );
     if (value !== undefined) {

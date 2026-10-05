@@ -47,6 +47,11 @@ interface LayerNodeProps {
   compositionFrameRate: number;
   shaderPreviewClock: ShaderPreviewClock;
   patterns: TilingPattern[];
+  /**
+   * Set for a runtime collection's read-only ghost instance (items 1..n-1): the item index its
+   * bindings read. The prototype itself is item 0 and renders without it.
+   */
+  collectionItemIndex?: number;
 }
 
 /**
@@ -74,7 +79,9 @@ export function LayerNode({
   compositionFrameRate,
   shaderPreviewClock,
   patterns,
+  collectionItemIndex,
 }: LayerNodeProps) {
+  const itemIndex = collectionItemIndex ?? 0;
   const testValues = useTestDataStore((s) => s.values);
   const contentRef = useRef<HTMLDivElement>(null);
   const readinessGeneration = useRef(0);
@@ -83,7 +90,14 @@ export function LayerNode({
   const lastEffectiveElement = useRef<Element>(layer.element);
   const resolvedContent = useMemo(() => {
     try {
-      const next = resolveEffectiveElement(layer, testValues, assets, dataFields, patterns);
+      const next = resolveEffectiveElement(
+        layer,
+        testValues,
+        assets,
+        dataFields,
+        patterns,
+        itemIndex,
+      );
       lastEffectiveElement.current = next;
       return { element: next, error: null };
     } catch (error) {
@@ -92,7 +106,7 @@ export function LayerNode({
         error: error instanceof Error ? error.message : String(error),
       };
     }
-  }, [assets, dataFields, layer, testValues, patterns]);
+  }, [assets, dataFields, layer, testValues, patterns, itemIndex]);
   const element = resolvedContent.element;
   const hasShaderPaint = hasElementShaderPaint(element);
   const lottieBackingSize = useMemo(() => lottieBackingSizeForLayer(layer), [layer]);
@@ -271,6 +285,7 @@ export function LayerNode({
       getLayerEffectsAtFrame(layer, useTimelineStore.getState().currentFrame),
       testValues,
       dataFields,
+      itemIndex,
     );
     const shaderEffect = getEffectStack(effects).some(
       (effect) => effect.type === 'shader' && effectEnabled(effect, effects),
@@ -294,7 +309,15 @@ export function LayerNode({
       unsubscribe();
       if (animationFrame !== null) cancelAnimationFrame(animationFrame);
     };
-  }, [layer, testValues, dataFields, transform.width, transform.height, shaderPreviewClock]);
+  }, [
+    layer,
+    testValues,
+    dataFields,
+    itemIndex,
+    transform.width,
+    transform.height,
+    shaderPreviewClock,
+  ]);
 
   if (!layer.isVisible) return null;
 
@@ -319,11 +342,13 @@ export function LayerNode({
     <div
       ref={registerRef}
       data-layer-id={layer.id}
+      data-collection-item={collectionItemIndex}
       className={[
         'layer-node',
         isSelected && 'selected',
         layer.isGuide && 'guide',
         layer.isLocked && 'locked',
+        collectionItemIndex !== undefined && 'collection-ghost',
       ]
         .filter(Boolean)
         .join(' ')}
