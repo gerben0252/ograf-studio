@@ -435,6 +435,10 @@ export function useAgentBridge(): void {
 
     const connect = () => {
       if (stopped) return;
+      if (!BRIDGE_URL) {
+        status({ connected: false, revision: null, activity: 'Agent bridge disabled' });
+        return;
+      }
       socket = new WebSocket(BRIDGE_URL);
       socket.addEventListener('open', () => {
         if (stopped) {

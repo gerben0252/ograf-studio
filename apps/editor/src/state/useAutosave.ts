@@ -2,10 +2,11 @@ import { useEffect, useRef } from 'react';
 import { useProjectStore } from './projectStore';
 import { saveAutosave } from './fileIO';
 
-export function useAutosave(delayMs = 500): void {
+export function useAutosave(delayMs = 500, enabled = true): void {
   const timeoutRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
+    if (!enabled) return;
     const unsubscribe = useProjectStore.subscribe((state) => {
       window.clearTimeout(timeoutRef.current);
       timeoutRef.current = window.setTimeout(() => saveAutosave(state.project), delayMs);
@@ -14,5 +15,5 @@ export function useAutosave(delayMs = 500): void {
       window.clearTimeout(timeoutRef.current);
       unsubscribe();
     };
-  }, [delayMs]);
+  }, [delayMs, enabled]);
 }

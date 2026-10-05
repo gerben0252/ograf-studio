@@ -25,6 +25,7 @@ import { selectableLayerIds } from '../state/selectAllLayers';
 import './Menubar.css';
 import { useDetachedWindows } from '../layout/detachedWindowContext';
 import { duplicateSelectedLayers } from '../state/editorShortcuts';
+import { isHostMode, requestHostSave, useHostBridgeStore } from '../host/hostBridge';
 
 const historyTime = (timestamp: number) =>
   new Date(timestamp).toLocaleTimeString([], {
@@ -64,6 +65,10 @@ export function Menubar({
   const history = useSyncExternalStore(subscribeHistory, getHistorySnapshot, getHistorySnapshot);
   const agentConnected = useAgentBridgeStatus((state) => state.connected);
   const agentActivity = useAgentBridgeStatus((state) => state.activity);
+  const hostMode = isHostMode();
+  const hostDirty = useHostBridgeStore((state) => state.dirty);
+  const hostSaving = useHostBridgeStore((state) => state.saving);
+  const hostReadOnly = useHostBridgeStore((state) => state.readOnly);
 
   useEffect(() => {
     if (!editMenuOpen && !windowMenuOpen) return;
@@ -199,7 +204,17 @@ export function Menubar({
     }
   };
 
-  const handleSave = () => setSaveDialogOpen(true);
+  const handleSave = () => {
+    if (!hostMode) {
+      setSaveDialogOpen(true);
+      return;
+    }
+    setStatus('Saving to host…');
+    requestHostSave().then(
+      () => setStatus('Saved to host'),
+      (err: unknown) => setStatus(err instanceof Error ? err.message : 'Save to host failed'),
+    );
+  };
 
   return (
     <header className="menubar" style={style}>
@@ -227,7 +242,10 @@ export function Menubar({
         <OgrafLogo />
         Studio
       </span>
-      <span className="menubar-project-name">{projectName}</span>
+      <span className="menubar-project-name">
+        {projectName}
+        {hostMode && hostDirty ? ' •' : ''}
+      </span>
       <nav className="menubar-actions">
         <button type="button" onClick={handleNew}>
           New
@@ -248,9 +266,14 @@ export function Menubar({
         <button
           type="button"
           onClick={handleSave}
-          title="Save editable .ogs source with a transparent PNG thumbnail."
+          disabled={hostMode && (hostSaving || hostReadOnly)}
+          title={
+            hostMode
+              ? 'Save to host: send the editable .ogs source and thumbnail to the embedding page.'
+              : 'Save editable .ogs source with a transparent PNG thumbnail.'
+          }
         >
-          Save Project
+          {hostMode ? 'Save' : 'Save Project'}
         </button>
         <div className="menubar-edit-control" ref={editMenuRef}>
           <button

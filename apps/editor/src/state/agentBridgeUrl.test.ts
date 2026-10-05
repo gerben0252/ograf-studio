@@ -25,4 +25,8 @@ describe('agent bridge URL', () => {
       }),
     ).toBe('ws://127.0.0.1:5000/editor');
   });
+
+  it('can be disabled for static embedded builds', () => {
+    expect(resolveAgentBridgeUrl('off', { protocol: 'http:', host: 'localhost:5179' })).toBeNull();
+  });
 });

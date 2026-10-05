@@ -128,6 +128,10 @@ Normal visual editing and browser-driven save/export remain available. A product
 served as static files; the MCP server is an optional authoring companion, not an application
 backend.
 
+To embed Studio in another web application (iframe, relative asset paths, saves and exports sent to
+the host page over `postMessage`), build with `npm run build:embed` and see
+[Embedding Studio](HOST_BRIDGE.md).
+
 ## Verification
 
 Run the complete local gate before publishing changes:

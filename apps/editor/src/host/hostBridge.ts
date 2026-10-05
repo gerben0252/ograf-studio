@@ -1,0 +1,373 @@
+/**
+ * Host bridge: lets a page that embeds Studio in an <iframe> open projects into Studio and receive
+ * saves, autosaves and OGraf package exports over window.postMessage.
+ *
+ * The bridge is inert unless Studio runs inside a frame AND the URL opts in with `?host=1` (or a
+ * `#host` hash). Messages are only accepted from `window.parent` at one allowed origin. See
+ * docs/HOST_BRIDGE.md for the versioned protocol.
+ */
+import { useEffect } from 'react';
+import { create } from 'zustand';
+import { getExportProfile, type ExportProfileMode } from '@ograf-editor/codegen';
+import type { Project } from '@ograf-editor/scene-model';
+import { useProjectStore } from '../state/projectStore';
+import { useSelectionStore } from '../state/selectionStore';
+import { resetHistory } from '../state/historyStore';
+import { parseProjectSource } from '../state/fileIO';
+import { importOgrafFiles } from '../state/importOgraf';
+import { buildCertifiedExportPackage } from '../state/exportPackage';
+import { certifyProject } from '../state/ografCompatibility';
+import { resolveHostBridgeConfig, type HostBridgeConfig } from './hostBridgeConfig';
+
+export { normalizeHostOrigin, resolveHostBridgeConfig } from './hostBridgeConfig';
+export type { HostBridgeConfig, HostEnvironment } from './hostBridgeConfig';
+
+export const HOST_BRIDGE_VERSION = 1;
+export const HOST_MESSAGE_PREFIX = 'ograf-host:';
+export const HOST_AUTOSAVE_DELAY_MS = 2000;
+export const HOST_CAPABILITIES = [
+  'open-project',
+  'open-package',
+  'save',
+  'autosave',
+  'thumbnail',
+  'dirty',
+  'save-request',
+  'export-files',
+] as const;
+
+function currentHostBridgeConfig(): HostBridgeConfig | null {
+  if (typeof window === 'undefined') return null;
+  let inFrame = false;
+  try {
+    inFrame = window.parent !== window;
+  } catch {
+    inFrame = true;
+  }
+  return resolveHostBridgeConfig({
+    inFrame,
+    search: window.location.search,
+    hash: window.location.hash,
+    parentOrigin: window.location.ancestorOrigins?.[0] ?? null,
+    referrer: document.referrer,
+    selfOrigin: window.location.origin,
+  });
+}
+
+/** Resolved once at startup; null when Studio is not hosted. */
+export const hostBridgeConfig: HostBridgeConfig | null = currentHostBridgeConfig();
+
+export function isHostMode(): boolean {
+  return hostBridgeConfig !== null;
+}
+
+interface HostBridgeState {
+  dirty: boolean;
+  readOnly: boolean;
+  saving: boolean;
+  setState: (patch: Partial<Omit<HostBridgeState, 'setState'>>) => void;
+}
+
+export const useHostBridgeStore = create<HostBridgeState>((set) => ({
+  dirty: false,
+  readOnly: false,
+  saving: false,
+  setState: (patch) => set(patch),
+}));
+
+type SaveReason = 'save' | 'autosave';
+type HostRequest = { type: string; requestId?: unknown; [key: string]: unknown };
+
+let activeSave: ((reason: SaveReason, requestId?: unknown) => Promise<void>) | null = null;
+
+/** Explicit "Save to host" (Menubar Save button, Ctrl+S). Resolves after the message is posted. */
+export function requestHostSave(): Promise<void> {
+  if (!activeSave) return Promise.reject(new Error('Host bridge is not active.'));
+  return activeSave('save');
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error ?? new Error('Could not read thumbnail.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function base64ToArrayBuffer(base64: string): ArrayBuffer {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+  return bytes.buffer;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Starts listening; returns a disposer. Only call when `config` came from resolveHostBridgeConfig. */
+export function startHostBridge(config: HostBridgeConfig): () => void {
+  const target = window.parent;
+  const post = (message: Record<string, unknown>, transfer: Transferable[] = []) =>
+    target.postMessage(message, config.allowedOrigin, transfer);
+  const hostState = useHostBridgeStore.getState().setState;
+
+  let disposed = false;
+  let loading = false;
+  let baseline: Project = useProjectStore.getState().project;
+  let lastSent: Project = baseline;
+  let dirty = false;
+  let readOnly = false;
+  let autosaveTimer: number | undefined;
+  let queue: Promise<void> = Promise.resolve();
+
+  const setDirty = (next: boolean) => {
+    if (next === dirty) return;
+    dirty = next;
+    hostState({ dirty });
+    post({ type: `${HOST_MESSAGE_PREFIX}dirty`, dirty });
+  };
+
+  const serialize = <T>(work: () => Promise<T>): Promise<T> => {
+    const result = queue.then(work, work);
+    queue = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  };
+
+  const save = (reason: SaveReason, requestId?: unknown) =>
+    serialize(async () => {
+      if (disposed) return;
+      if (reason === 'save') window.clearTimeout(autosaveTimer);
+      const project = useProjectStore.getState().project;
+      if (readOnly) {
+        post({
+          type: `${HOST_MESSAGE_PREFIX}save`,
+          requestId,
+          reason,
+          ok: false,
+          error: 'The host opened this project read-only.',
+        });
+        return;
+      }
+      hostState({ saving: true });
+      const warnings: string[] = [];
+      let thumbnail: string | null = null;
+      let compatibility: { valid: boolean; errors: string[] } | undefined;
+      try {
+        const { createTemplateThumbnail } = await import('../state/templateThumbnail');
+        thumbnail = await blobToDataUrl(await createTemplateThumbnail(structuredClone(project)));
+      } catch (error) {
+        warnings.push(`Thumbnail unavailable: ${errorMessage(error)}`);
+      }
+      if (reason === 'save') {
+        try {
+          const result = await certifyProject(structuredClone(project));
+          compatibility = { valid: result.valid, errors: result.errors };
+        } catch (error) {
+          compatibility = { valid: false, errors: [errorMessage(error)] };
+        }
+      }
+      if (disposed) return;
+      lastSent = project;
+      if (reason === 'save') baseline = project;
+      post({
+        type: `${HOST_MESSAGE_PREFIX}save`,
+        requestId,
+        reason,
+        ok: true,
+        name: project.name,
+        projectId: project.id,
+        project: JSON.stringify(project, null, 2),
+        thumbnail,
+        ...(compatibility ? { compatibility } : {}),
+        warnings,
+      });
+      hostState({ saving: false });
+      setDirty(useProjectStore.getState().project !== baseline);
+    }).finally(() => hostState({ saving: false }));
+
+  const scheduleAutosave = () => {
+    window.clearTimeout(autosaveTimer);
+    if (readOnly) return;
+    autosaveTimer = window.setTimeout(() => {
+      if (useProjectStore.getState().project !== lastSent) void save('autosave');
+    }, HOST_AUTOSAVE_DELAY_MS);
+  };
+
+  const open = async (message: HostRequest) => {
+    const { requestId } = message;
+    try {
+      let project: Project;
+      let mode: string = 'project';
+      let warnings: string[] = [];
+      if (message.project !== undefined && message.project !== null) {
+        project = parseProjectSource(
+          typeof message.project === 'string' ? message.project : JSON.stringify(message.project),
+        );
+      } else if (
+        message.package &&
+        typeof message.package === 'object' &&
+        'files' in message.package &&
+        message.package.files &&
+        typeof message.package.files === 'object'
+      ) {
+        const imported = await importOgrafFiles(
+          message.package.files as Record<string, ArrayBuffer | Uint8Array | string>,
+        );
+        project = imported.project;
+        mode = imported.mode;
+        warnings = imported.warnings;
+      } else {
+        throw new Error('ograf-host:open requires `project` (.ogs) or `package.files`.');
+      }
+      if (typeof message.name === 'string' && message.name.trim()) project.name = message.name;
+      if (disposed) return;
+      window.clearTimeout(autosaveTimer);
+      loading = true;
+      try {
+        useProjectStore.getState().loadProject(project);
+      } finally {
+        loading = false;
+      }
+      resetHistory();
+      useSelectionStore.getState().select(null);
+      baseline = lastSent = useProjectStore.getState().project;
+      readOnly = message.readOnly === true;
+      hostState({ readOnly });
+      dirty = true; // force a dirty:false notification for the freshly opened document
+      setDirty(false);
+      post({
+        type: `${HOST_MESSAGE_PREFIX}opened`,
+        requestId,
+        ok: true,
+        name: baseline.name,
+        projectId: baseline.id,
+        mode,
+        warnings,
+      });
+    } catch (error) {
+      post({
+        type: `${HOST_MESSAGE_PREFIX}opened`,
+        requestId,
+        ok: false,
+        error: errorMessage(error),
+      });
+    }
+  };
+
+  const exportPackage = (message: HostRequest) =>
+    serialize(async () => {
+      const { requestId } = message;
+      try {
+        const project = useProjectStore.getState().project;
+        const compositionId =
+          typeof message.compositionId === 'string'
+            ? message.compositionId
+            : project.mainCompositionId;
+        const composition = project.compositions.find((item) => item.id === compositionId);
+        if (!composition) throw new Error(`Unknown composition "${compositionId}".`);
+        const profileId = (
+          typeof message.profile === 'string' ? message.profile : 'dual'
+        ) as ExportProfileMode;
+        const profile = getExportProfile(profileId);
+        if (!profile) throw new Error(`Unknown export profile "${profileId}".`);
+        const result = await buildCertifiedExportPackage(project, composition, profile);
+        const files: Record<string, string | ArrayBuffer> = {
+          [result.manifestFileName]: JSON.stringify(result.manifest, null, 2),
+          'main.js': result.mainJs,
+        };
+        const transfer: ArrayBuffer[] = [];
+        for (const resource of result.resources) {
+          if (resource.base64) {
+            const buffer = base64ToArrayBuffer(resource.data);
+            files[resource.path] = buffer;
+            transfer.push(buffer);
+          } else files[resource.path] = resource.data;
+        }
+        if (disposed) return;
+        post(
+          {
+            type: `${HOST_MESSAGE_PREFIX}exported`,
+            requestId,
+            ok: true,
+            name: project.name,
+            profile: profile.id,
+            manifestPath: result.manifestFileName,
+            files,
+            compatibility: {
+              valid: result.compatibility.valid,
+              errors: result.compatibility.errors,
+            },
+          },
+          transfer,
+        );
+      } catch (error) {
+        post({
+          type: `${HOST_MESSAGE_PREFIX}exported`,
+          requestId,
+          ok: false,
+          error: errorMessage(error),
+        });
+      }
+    });
+
+  const onMessage = (event: MessageEvent) => {
+    if (event.source !== target || event.origin !== config.allowedOrigin) return;
+    const message = event.data as HostRequest | null;
+    if (!message || typeof message !== 'object' || typeof message.type !== 'string') return;
+    if (!message.type.startsWith(HOST_MESSAGE_PREFIX)) return;
+    switch (message.type.slice(HOST_MESSAGE_PREFIX.length)) {
+      case 'open':
+        void open(message);
+        break;
+      case 'save-request':
+        void save('save', message.requestId).catch(() => undefined);
+        break;
+      case 'export':
+        void exportPackage(message);
+        break;
+      default:
+        break;
+    }
+  };
+
+  const onKeyDown = (event: KeyboardEvent) => {
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 's') {
+      event.preventDefault();
+      void save('save').catch(() => undefined);
+    }
+  };
+
+  const unsubscribe = useProjectStore.subscribe((state, previous) => {
+    if (loading || state.project === previous.project) return;
+    setDirty(state.project !== baseline);
+    scheduleAutosave();
+  });
+
+  activeSave = save;
+  window.addEventListener('message', onMessage);
+  window.addEventListener('keydown', onKeyDown);
+  post({
+    type: `${HOST_MESSAGE_PREFIX}ready`,
+    version: HOST_BRIDGE_VERSION,
+    capabilities: [...HOST_CAPABILITIES],
+  });
+
+  return () => {
+    disposed = true;
+    window.clearTimeout(autosaveTimer);
+    unsubscribe();
+    window.removeEventListener('message', onMessage);
+    window.removeEventListener('keydown', onKeyDown);
+    if (activeSave === save) activeSave = null;
+  };
+}
+
+/** Mount once near the app root; does nothing unless Studio is hosted. */
+export function useHostBridge(): void {
+  useEffect(() => (hostBridgeConfig ? startHostBridge(hostBridgeConfig) : undefined), []);
+}

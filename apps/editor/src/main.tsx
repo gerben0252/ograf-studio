@@ -6,8 +6,10 @@ import '@fontsource/nunito/vietnamese-400.css';
 import './index.css';
 import App from './App.tsx';
 import { initializeEditorSession } from './state/editorStartup';
+import { isHostMode } from './host/hostBridge';
 
-initializeEditorSession();
+// A hosting page owns the document; never resurrect an unrelated local autosave inside it.
+initializeEditorSession(isHostMode() ? null : undefined);
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

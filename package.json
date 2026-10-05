@@ -15,6 +15,7 @@
     "server:package": "npm run build --workspace @ograf-editor/ograf-runtime && npm run build:standalone --workspace editor && bun run scripts/buildStandalone.mjs",
     "server:package:all": "npm run build --workspace @ograf-editor/ograf-runtime && npm run build:standalone --workspace editor && bun run scripts/buildStandaloneMatrix.mjs && bun run scripts/verifyStandaloneArtifacts.mjs",
     "build": "npm run build --workspace @ograf-editor/ograf-runtime && npm run build --workspaces --if-present",
+    "build:embed": "npm run build --workspace @ograf-editor/ograf-runtime && npm run build:embed --workspace editor",
     "lint": "oxlint",
     "pretest": "npm run build --workspace @ograf-editor/ograf-runtime",
     "test": "vitest run",

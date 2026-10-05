@@ -8,6 +8,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "build:standalone": "tsc -b && vite build --mode standalone",
+    "build:embed": "tsc -b && vite build --mode embed",
     "lint": "oxlint",
     "typecheck": "tsc -b",
     "preview": "vite preview"

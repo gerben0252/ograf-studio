@@ -3,10 +3,12 @@ export interface BrowserLocation {
   host: string;
 }
 
+/** Returns null when the agent bridge is disabled (`off`), e.g. for static embedded builds. */
 export function resolveAgentBridgeUrl(
   configuredUrl: string | undefined,
   location: BrowserLocation,
-): string {
+): string | null {
+  if (configuredUrl === 'off') return null;
   if (configuredUrl && configuredUrl !== 'same-origin') return configuredUrl;
   if (configuredUrl === 'same-origin') {
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';

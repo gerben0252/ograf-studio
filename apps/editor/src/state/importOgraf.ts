@@ -1044,6 +1044,22 @@ export async function importOgrafData(
   return importEntries(new Map([[normalizePackagePath(fileName), bytes]]));
 }
 
+/** Imports loose package files supplied in memory, e.g. by an embedding host page. */
+export async function importOgrafFiles(
+  files: Record<string, ArrayBuffer | Uint8Array | string>,
+): Promise<OgrafImportResult> {
+  const entries = new Map<string, Uint8Array>();
+  let total = 0;
+  for (const [path, data] of Object.entries(files)) {
+    const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data);
+    total += bytes.byteLength;
+    if (total > MAX_PACKAGE_BYTES)
+      throw new Error('OGraf package exceeds the 128 MB import limit.');
+    entries.set(normalizePackagePath(path), bytes);
+  }
+  return importEntries(entries);
+}
+
 async function importSelectedFiles(files: readonly File[]): Promise<OgrafImportResult> {
   if (files.length === 1 && /\.zip$/i.test(files[0]!.name)) {
     return importOgrafData(files[0]!.name, await files[0]!.arrayBuffer());

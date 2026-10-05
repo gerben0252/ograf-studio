@@ -38,8 +38,16 @@ function keepExportRuntimeFresh(): Plugin {
 }
 
 // https://vite.dev/config/
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   // Export embeds the runtime distribution as raw source. Rebuild it whenever its source changes
   // so a long-running editor dev session cannot preview newer code than it packages.
   plugins: [react(), keepExportRuntimeFresh()],
-});
+  // `--mode embed`: static build with relative asset URLs, servable from any sub-path and
+  // embeddable in an iframe (see docs/HOST_BRIDGE.md). OGRAF_EMBED_OUT_DIR overrides the output.
+  ...(mode === 'embed'
+    ? {
+        base: './',
+        build: { outDir: process.env.OGRAF_EMBED_OUT_DIR || 'dist-embed', emptyOutDir: true },
+      }
+    : {}),
+}));

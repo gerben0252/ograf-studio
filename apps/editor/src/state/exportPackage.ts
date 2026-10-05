@@ -20,12 +20,17 @@ export type ExportZipResult = ExportArtifacts & {
   saveResult: 'saved' | 'cancelled' | 'downloaded';
 };
 
-/** Packages only an OGraf-certified project; no save/download starts before all checks pass. */
-export async function exportProjectAsZip(
+export type CertifiedExportPackage = ExportArtifacts & { compatibility: OGrafCompatibilityResult };
+
+/**
+ * Compiles, thumbnails and certifies the exact package files without saving them anywhere.
+ * Throws when the OGraf compatibility gate fails.
+ */
+export async function buildCertifiedExportPackage(
   project: Project,
   composition: Composition,
   profile?: ExportProfile,
-): Promise<ExportZipResult> {
+): Promise<CertifiedExportPackage> {
   const snapshot = structuredClone(project);
   const snapshotComposition = structuredClone(composition);
   let artifacts = buildExportArtifacts(snapshot, snapshotComposition, profile);
@@ -46,6 +51,20 @@ export async function exportProjectAsZip(
       `Export blocked by OGraf compatibility gate: ${compatibility.errors.join(' ')}`,
     );
   }
+  return { ...artifacts, compatibility };
+}
+
+/** Packages only an OGraf-certified project; no save/download starts before all checks pass. */
+export async function exportProjectAsZip(
+  project: Project,
+  composition: Composition,
+  profile?: ExportProfile,
+): Promise<ExportZipResult> {
+  const { compatibility, ...artifacts } = await buildCertifiedExportPackage(
+    project,
+    composition,
+    profile,
+  );
   const zip = new JSZip();
   zip.file(artifacts.manifestFileName, JSON.stringify(artifacts.manifest, null, 2));
   zip.file('main.js', artifacts.mainJs);
@@ -55,7 +74,7 @@ export async function exportProjectAsZip(
   const blob = await zip.generateAsync({ type: 'blob' });
   const saveResult = await saveBlobToFile(
     blob,
-    `${snapshot.name || 'untitled'}${profile?.fileNameSuffix ?? ''}.ograf.zip`,
+    `${project.name || 'untitled'}${profile?.fileNameSuffix ?? ''}.ograf.zip`,
     ZIP_FILE_TYPES,
   );
   return { ...artifacts, compatibility, saveResult };
