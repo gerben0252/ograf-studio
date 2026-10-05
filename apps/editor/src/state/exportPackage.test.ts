@@ -268,6 +268,10 @@ describe('export package artifacts', () => {
         base64: false,
       }),
     ]);
+    // Both faces point at the single packaged file, never at inline bytes or `asset:` references.
+    expect(artifacts.mainJs.match(/"source":"fonts\/rubik-regular\.woff2"/g)).toHaveLength(2);
+    expect(artifacts.mainJs).not.toContain(dataUri);
+    expect(artifacts.mainJs).not.toContain('"source":"asset:');
   });
 
   it('blocks packaging before invoking a save flow when validation fails', async () => {

@@ -185,7 +185,9 @@ export function compileDescriptor(
       .filter((asset) => asset.kind === 'font')
       .map((asset) => ({
         family: asset.fontFamily || asset.name.replace(/\.[^.]+$/, ''),
-        source: `asset:${asset.id}`,
+        // Like image sources, fonts resolve to the stored bytes: browsers cannot fetch the
+        // editor-only `asset:` scheme. Export packaging maps these data URIs to package paths.
+        source: asset.dataUri,
         mimeType: asset.mimeType,
         weight: asset.fontWeight || '100 900',
         style: asset.fontStyle || 'normal',

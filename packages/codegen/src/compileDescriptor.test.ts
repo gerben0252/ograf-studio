@@ -1,6 +1,7 @@
 import { getElementShaderPaint } from '@ograf-editor/scene-model';
 import { describe, expect, it } from 'vitest';
 import {
+  createAsset,
   createComposition,
   createFieldDefinition,
   createKeyframe,
@@ -255,6 +256,24 @@ describe('compileDescriptor', () => {
       blur: 2,
       dropShadowEnabled: true,
     });
+  });
+
+  it('compiles font resources to loadable data URIs instead of editor asset references', () => {
+    const dataUri = 'data:font/woff2;base64,d09GMg==';
+    const composition = compositionWith([createLayerOfKind('text')]);
+    composition.assets.push(
+      createAsset({
+        name: 'Brand.woff2',
+        kind: 'font',
+        mimeType: 'font/woff2',
+        dataUri,
+        fontFamily: 'Brand',
+        fontWeight: '700',
+      }),
+    );
+    expect(compileDescriptor(composition).fonts).toEqual([
+      { family: 'Brand', source: dataUri, mimeType: 'font/woff2', weight: '700', style: 'normal' },
+    ]);
   });
 
   it('preserves independent property keys and custom curves in the runtime descriptor', () => {
