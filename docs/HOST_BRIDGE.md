@@ -73,6 +73,24 @@ Serve Studio from the same origin as the host where possible. When the host is c
 Chromium throttles Studio's off-screen certification frame, so the OGraf lifecycle checks run by
 an explicit save and by `export` can time out (`compatibility.valid: false`, export blocked).
 
+### In a sandbox of its own origin
+
+A host can keep Studio away from its own session by leaving `allow-same-origin` out of the frame's
+`sandbox` (`allow-scripts allow-modals allow-downloads` is enough). Studio then has the origin
+`null`: check `event.source` and accept `event.origin === 'null'`, and post to it with the target
+`'*'`. Always pass `hostOrigin`. The host has to provide the rest:
+
+- `Access-Control-Allow-Origin: *` on Studio's files. The module bundle, the fonts and the files
+  Studio fetches from its own folder count as cross-origin requests there;
+- a Content-Security-Policy, if there is one, that allows `blob:` and `'unsafe-eval'` for scripts
+  and `blob:` for workers, images, fonts, media and `connect-src`;
+- a script before the bundle for what such a page lacks. `localStorage` throws, so replace it to keep
+  the panel layout while the page is open. The certification of a package needs a frame it can reach
+  into, which such a page cannot make: without a replacement for `document.createElement('iframe')`
+  whose `contentWindow` and `contentDocument` are the page's own, `save` reports
+  `compatibility.valid: false` and `export` fails. Leave frames that have a `sandbox` attribute
+  alone: a composition's Functions run in one, and need the real thing.
+
 ## Protocol (version 1)
 
 All messages are plain objects with a `type`. `requestId` is any value the host chooses; Studio
@@ -130,7 +148,10 @@ Capabilities are additive; check for one before using the messages it names.
   `<project id>.ograf.json`) and `main.js` as strings, binary resources (images, fonts, the
   `<id>_thumb.png` thumbnail) as `ArrayBuffer`s. It uses Studio's exporter and certification gate;
   a failing gate replies `ok: false` with the errors. `warnings` names the fonts that are not in the
-  package. No ZIP is involved.
+  package. Licence texts of included fonts and shaders come as strings under `licenses/`. No ZIP is
+  involved.
+- A template with Functions, Media Cues, audio or a video background plays in real time only: `export`
+  refuses it in the default `dual` profile, so ask for `profile: "realtime"`.
 
 ## Live preview data
 
