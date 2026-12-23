@@ -1543,7 +1543,12 @@ export function Stage({ style }: { style?: CSSProperties }) {
 
   const selectFromPointer = (
     layer: Layer,
-    { additive, deep, clientX, clientY }: Parameters<ComponentProps<typeof LayerNode>['onSelect']>[0],
+    {
+      additive,
+      deep,
+      clientX,
+      clientY,
+    }: Parameters<ComponentProps<typeof LayerNode>['onSelect']>[0],
   ) => {
     if (cropping) return;
     const target =

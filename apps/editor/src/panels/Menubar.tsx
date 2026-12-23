@@ -601,134 +601,139 @@ export function Menubar({
                   <span aria-hidden="true" />
                   New…
                 </button>
-                {hostCompact ? null : (<>
-                <div className="menubar-menu-separator" role="separator" />
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    closeMenus();
-                    void handleOpen();
-                  }}
-                >
-                  <span aria-hidden="true" />
-                  Open…
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    closeMenus();
-                    setRemoteDialogOpen(true);
-                  }}
-                >
-                  <span aria-hidden="true" />
-                  Open from URL…
-                </button>
-                {isEmbedBuild() ? null : (
-                <div
-                  className="menubar-recent-control"
-                  onPointerEnter={() => setRecentMenuOpen(true)}
-                >
-                  <button
-                    ref={recentTriggerRef}
-                    type="button"
-                    role="menuitem"
-                    aria-haspopup="menu"
-                    aria-expanded={recentMenuOpen}
-                    aria-controls="menubar-recent-menu"
-                    onClick={() => {
-                      recentFocusRequested.current = true;
-                      setRecentMenuOpen(true);
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.key !== 'ArrowRight') return;
-                      event.preventDefault();
-                      event.stopPropagation();
-                      recentFocusRequested.current = true;
-                      setRecentMenuOpen(true);
-                    }}
-                  >
-                    <span aria-hidden="true" />
-                    Open Recent<b aria-hidden="true">›</b>
-                  </button>
-                  {recentMenuOpen && (
-                    <div
-                      id="menubar-recent-menu"
-                      ref={recentMenuRef}
-                      className="menubar-recent-menu"
-                      style={recentMenuPosition}
-                      role="menu"
-                      aria-label="Open Recent"
-                      onKeyDown={(event) => {
-                        if (event.key === 'ArrowLeft' || event.key === 'Escape') {
-                          event.preventDefault();
-                          event.stopPropagation();
-                          setRecentMenuOpen(false);
-                          recentTriggerRef.current?.focus();
-                        } else if (['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) {
-                          event.preventDefault();
-                          event.stopPropagation();
-                          const items = [
-                            ...(recentMenuRef.current?.querySelectorAll<HTMLButtonElement>(
-                              'button:not(:disabled)',
-                            ) ?? []),
-                          ];
-                          const current = items.indexOf(
-                            ownerWindow.document.activeElement as HTMLButtonElement,
-                          );
-                          if (!items.length) return;
-                          const index =
-                            event.key === 'Home'
-                              ? 0
-                              : event.key === 'End'
-                                ? items.length - 1
-                                : (current + (event.key === 'ArrowDown' ? 1 : items.length - 1)) %
-                                  items.length;
-                          items[index]?.focus();
-                        }
+                {hostCompact ? null : (
+                  <>
+                    <div className="menubar-menu-separator" role="separator" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        closeMenus();
+                        void handleOpen();
                       }}
                     >
-                      {recentLoading ? (
-                        <p role="status">Loading recent documents…</p>
-                      ) : recentDocuments.length ? (
-                        recentDocuments.map((item, index) => (
-                          <button
-                            key={item.id}
-                            type="button"
-                            role="menuitem"
-                            title={`${item.name} · ${item.url ? 'URL' : 'Local file'} · ${new Date(item.openedAt).toLocaleString()}`}
-                            onClick={() => void handleOpenRecent(item)}
+                      <span aria-hidden="true" />
+                      Open…
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        closeMenus();
+                        setRemoteDialogOpen(true);
+                      }}
+                    >
+                      <span aria-hidden="true" />
+                      Open from URL…
+                    </button>
+                    {isEmbedBuild() ? null : (
+                      <div
+                        className="menubar-recent-control"
+                        onPointerEnter={() => setRecentMenuOpen(true)}
+                      >
+                        <button
+                          ref={recentTriggerRef}
+                          type="button"
+                          role="menuitem"
+                          aria-haspopup="menu"
+                          aria-expanded={recentMenuOpen}
+                          aria-controls="menubar-recent-menu"
+                          onClick={() => {
+                            recentFocusRequested.current = true;
+                            setRecentMenuOpen(true);
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key !== 'ArrowRight') return;
+                            event.preventDefault();
+                            event.stopPropagation();
+                            recentFocusRequested.current = true;
+                            setRecentMenuOpen(true);
+                          }}
+                        >
+                          <span aria-hidden="true" />
+                          Open Recent<b aria-hidden="true">›</b>
+                        </button>
+                        {recentMenuOpen && (
+                          <div
+                            id="menubar-recent-menu"
+                            ref={recentMenuRef}
+                            className="menubar-recent-menu"
+                            style={recentMenuPosition}
+                            role="menu"
+                            aria-label="Open Recent"
+                            onKeyDown={(event) => {
+                              if (event.key === 'ArrowLeft' || event.key === 'Escape') {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                setRecentMenuOpen(false);
+                                recentTriggerRef.current?.focus();
+                              } else if (
+                                ['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)
+                              ) {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                const items = [
+                                  ...(recentMenuRef.current?.querySelectorAll<HTMLButtonElement>(
+                                    'button:not(:disabled)',
+                                  ) ?? []),
+                                ];
+                                const current = items.indexOf(
+                                  ownerWindow.document.activeElement as HTMLButtonElement,
+                                );
+                                if (!items.length) return;
+                                const index =
+                                  event.key === 'Home'
+                                    ? 0
+                                    : event.key === 'End'
+                                      ? items.length - 1
+                                      : (current +
+                                          (event.key === 'ArrowDown' ? 1 : items.length - 1)) %
+                                        items.length;
+                                items[index]?.focus();
+                              }
+                            }}
                           >
-                            <span aria-hidden="true">{index + 1}</span>
-                            <span className="menubar-recent-name">{item.name}</span>
-                            <small>{item.url ? 'URL' : ''}</small>
-                          </button>
-                        ))
-                      ) : (
-                        <p role="status">
-                          {recentUnavailable
-                            ? 'Recent document storage is unavailable in this browser.'
-                            : 'No recent documents.'}
-                        </p>
-                      )}
-                    </div>
-                  )}
-                </div>
+                            {recentLoading ? (
+                              <p role="status">Loading recent documents…</p>
+                            ) : recentDocuments.length ? (
+                              recentDocuments.map((item, index) => (
+                                <button
+                                  key={item.id}
+                                  type="button"
+                                  role="menuitem"
+                                  title={`${item.name} · ${item.url ? 'URL' : 'Local file'} · ${new Date(item.openedAt).toLocaleString()}`}
+                                  onClick={() => void handleOpenRecent(item)}
+                                >
+                                  <span aria-hidden="true">{index + 1}</span>
+                                  <span className="menubar-recent-name">{item.name}</span>
+                                  <small>{item.url ? 'URL' : ''}</small>
+                                </button>
+                              ))
+                            ) : (
+                              <p role="status">
+                                {recentUnavailable
+                                  ? 'Recent document storage is unavailable in this browser.'
+                                  : 'No recent documents.'}
+                              </p>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        closeMenus();
+                        void handleImportOgraf();
+                      }}
+                      title="Best-effort conversion from an OGraf .zip package or *.ograf.json manifest."
+                    >
+                      <span aria-hidden="true" />
+                      Import OGraf
+                    </button>
+                  </>
                 )}
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    closeMenus();
-                    void handleImportOgraf();
-                  }}
-                  title="Best-effort conversion from an OGraf .zip package or *.ograf.json manifest."
-                >
-                  <span aria-hidden="true" />
-                  Import OGraf
-                </button>
-                </>)}
                 {projectSet ? (
                   <button
                     type="button"
@@ -761,34 +766,36 @@ export function Menubar({
                   <span aria-hidden="true" />
                   Save
                 </button>
-                {hostMode ? null : (<>
-                <button
-                  type="button"
-                  role="menuitem"
-                  disabled={savingDocument}
-                  onClick={() => {
-                    closeMenus();
-                    void handleSave('save-as');
-                  }}
-                  title="Choose a new filename and location for the current document."
-                >
-                  <span aria-hidden="true" />
-                  Save As…
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  disabled={savingDocument || (!!projectSet && !activeTemplateId)}
-                  onClick={() => {
-                    closeMenus();
-                    setSaveDialogOpen(true);
-                  }}
-                  title="Save the active template as a separate .ogs file, with optional thumbnail."
-                >
-                  <span aria-hidden="true" />
-                  Save Template Copy…
-                </button>
-                </>)}
+                {hostMode ? null : (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={savingDocument}
+                      onClick={() => {
+                        closeMenus();
+                        void handleSave('save-as');
+                      }}
+                      title="Choose a new filename and location for the current document."
+                    >
+                      <span aria-hidden="true" />
+                      Save As…
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={savingDocument || (!!projectSet && !activeTemplateId)}
+                      onClick={() => {
+                        closeMenus();
+                        setSaveDialogOpen(true);
+                      }}
+                      title="Save the active template as a separate .ogs file, with optional thumbnail."
+                    >
+                      <span aria-hidden="true" />
+                      Save Template Copy…
+                    </button>
+                  </>
+                )}
                 <div className="menubar-menu-separator" role="separator" />
                 <button
                   type="button"

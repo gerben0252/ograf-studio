@@ -43,9 +43,7 @@ const bootCreatedProject = useProjectStore.getState().project;
 void Promise.all([
   // A hosting page owns the document; never resurrect an unrelated local autosave inside it, and
   // leave out the welcome screen: the host opens the document.
-  isHostMode()
-    ? undefined
-    : initializeEditorSession(undefined, workspaceReady, bootCreatedProject),
+  isHostMode() ? undefined : initializeEditorSession(undefined, workspaceReady, bootCreatedProject),
   workspaceReady,
   pluginsReady,
 ]).then(renderApp, renderApp);

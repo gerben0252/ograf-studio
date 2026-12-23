@@ -172,10 +172,7 @@ describe('canvas runtime collections', () => {
     expect(resolveEffectiveElement(label, values, [], composition.dataFields)).toMatchObject({
       content: 'Ada',
     });
-    const [ghost] = collectionGhostsByLayer(
-      composition,
-      collectionPreviewRows(composition, values),
-    )
+    const [ghost] = collectionGhostsByLayer(composition, collectionPreviewRows(composition, values))
       .get(label.id)!
       .filter(({ prototype }) => prototype.id === label.id);
     expect(resolveEffectiveElement(label, ghost!.values, [], composition.dataFields)).toMatchObject(

@@ -1,5 +1,9 @@
 import type { Composition, TextElement } from '@ograf-editor/scene-model';
-import { collectionPreviewRows, collectionRowKey, compileCanvasDescriptor } from './canvasCollections';
+import {
+  collectionPreviewRows,
+  collectionRowKey,
+  compileCanvasDescriptor,
+} from './canvasCollections';
 import { buildRuntimeTimeline, publishRuntimeVisualRuleEffect } from '@ograf-editor/ograf-runtime';
 import type { CompiledGraphicDescriptor, CompiledLayer } from '@ograf-editor/ograf-types';
 import { editorVisualRuleEffects, previewBindingData } from '../state/dataBinding';
@@ -20,10 +24,7 @@ export function editorRuntimeData(composition: Composition, layers: readonly Com
       row?.values ?? state.values,
       state.visualRuleStateOverrides,
     );
-    publishRuntimeVisualRuleEffect(
-      layer,
-      effects.get(item?.prototypeLayerId ?? layer.id) ?? null,
-    );
+    publishRuntimeVisualRuleEffect(layer, effects.get(item?.prototypeLayerId ?? layer.id) ?? null);
   }
   return previewBindingData(composition.dataFields, state.values);
 }

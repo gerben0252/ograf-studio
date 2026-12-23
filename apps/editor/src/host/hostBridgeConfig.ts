@@ -51,7 +51,8 @@ export function resolveHostBridgeConfig(env: HostEnvironment): HostBridgeConfig 
 }
 
 function currentHostBridgeConfig(): HostBridgeConfig | null {
-  if (typeof window === 'undefined') return null;
+  // Every window in a browser has a parent; a stand-in window in a test has none.
+  if (typeof window === 'undefined' || !window.parent) return null;
   let inFrame = false;
   try {
     inFrame = window.parent !== window;

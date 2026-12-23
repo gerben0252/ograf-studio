@@ -156,7 +156,9 @@ export const useTestDataStore = create<TestDataState>((set) => ({
   overflowLayerIds: [],
   setOverflowLayerIds: (overflowLayerIds) => set({ overflowLayerIds }),
   setValue: (fieldId, value, layers = [], fields = []) =>
-    set((state) => withUserValues(state, { ...state.userValues, [fieldId]: value }, layers, fields)),
+    set((state) =>
+      withUserValues(state, { ...state.userValues, [fieldId]: value }, layers, fields),
+    ),
   setValues: (patch, layers = [], fields = []) =>
     set((state) => withUserValues(state, { ...state.userValues, ...patch }, layers, fields)),
   replaceValues: (values, layers = [], fields = []) =>
@@ -225,6 +227,9 @@ export const useTestDataStore = create<TestDataState>((set) => ({
     set((state) => {
       // The host's values are the on-air data: what they leave out does not show a default.
       for (const value of Object.values(hostValues ?? {})) wholePreviewValue(value);
-      return { hostValues, ...withUserValues({ ...state, hostValues }, state.userValues, layers, fields) };
+      return {
+        hostValues,
+        ...withUserValues({ ...state, hostValues }, state.userValues, layers, fields),
+      };
     }),
 }));

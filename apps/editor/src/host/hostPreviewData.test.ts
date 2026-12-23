@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   createComposition,
   createFieldDefinition,
@@ -17,6 +17,12 @@ import {
 } from './hostPreviewData';
 import { resolvePreviewFieldValue } from '../state/previewFieldValue';
 import { useTestDataStore } from '../state/testDataStore';
+
+// The runtime package entry defines custom elements (DOM-only); the filter itself is pure.
+vi.mock(
+  '@ograf-editor/ograf-runtime',
+  () => import('../../../../packages/ograf-runtime/src/dataExposure'),
+);
 
 function scorebug(): Composition {
   const home = createFieldDefinition('object', {

@@ -11,7 +11,6 @@ import {
   createLayerOfKind,
   createLayerVisualRule,
   createMediaCue,
-  createAsset,
   createProject,
   createImageElement,
   createTextElement,

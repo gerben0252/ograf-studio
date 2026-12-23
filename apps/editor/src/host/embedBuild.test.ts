@@ -33,9 +33,9 @@ describe('embed build', () => {
     const { useRendererPluginSettingsStore } = await import('../state/pluginSettingsStore');
     await useRendererPluginSettingsStore.getState().refresh();
     expect(open).not.toHaveBeenCalled();
-    await expect(
-      useRendererPluginSettingsStore.getState().install({} as never),
-    ).rejects.toThrow(/included plugins/);
+    await expect(useRendererPluginSettingsStore.getState().install({} as never)).rejects.toThrow(
+      /included plugins/,
+    );
   });
 
   it('lists the shipped examples without asking the examples repository', async () => {
