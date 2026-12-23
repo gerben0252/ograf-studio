@@ -108,7 +108,12 @@ function appendFont(composition: Composition, asset: Asset) {
 /** Prepare only disposable export snapshots. The original project stays editable and unchanged. */
 export async function resolveExportFonts(
   compositions: readonly Composition[],
-  options: { signal?: AbortSignal; shareEmbedded?: boolean } = {},
+  options: {
+    signal?: AbortSignal;
+    shareEmbedded?: boolean;
+    /** Never contact Google Fonts; report what is not embedded instead. */
+    offline?: boolean;
+  } = {},
 ): Promise<string[]> {
   const { signal } = options;
   signal?.throwIfAborted();
@@ -147,7 +152,11 @@ export async function resolveExportFonts(
       pending.set(family, requests);
     }
   }
-  if (!pending.size) return [...problems];
+  if (options.offline)
+    for (const requests of pending.values())
+      for (const { use } of requests)
+        warn(use, 'No embedded font file, and this Studio does not download fonts.');
+  if (!pending.size || options.offline) return [...problems];
   const timeout = AbortSignal.timeout(15000);
   const stop = signal ? AbortSignal.any([signal, timeout]) : timeout;
   const decoder = new TextDecoder('utf-8', { fatal: true });

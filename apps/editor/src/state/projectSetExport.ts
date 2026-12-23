@@ -15,6 +15,7 @@ import {
   type ExportProfile,
 } from '@ograf-editor/codegen';
 import { projectWithNodosLabels, type Project } from '@ograf-editor/scene-model';
+import { isEmbedBuild } from '../host/embedBuild';
 import { createCertifiedProjectPackage } from './exportPackage';
 import { reviewExportFonts, type ExportFontOptions } from './exportFonts';
 import { generateExportZip } from './exportZip';
@@ -351,7 +352,7 @@ async function prepareIndependentSetExport(
   }
   const warnings = await resolveExportFonts(
     sources.map(({ composition }) => composition),
-    { signal },
+    { signal, offline: isEmbedBuild() },
   );
   await reviewExportFonts(warnings, { signal, onFontWarnings });
 

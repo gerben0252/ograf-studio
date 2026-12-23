@@ -1,3 +1,4 @@
+import { isHostMode } from '../host/hostBridgeConfig';
 import { useCanvasViewStore } from '../state/canvasViewStore';
 import { usePaneRequestStore } from '../state/paneRequestStore';
 import { useWorkspaceStore } from '../state/workspaceStore';
@@ -90,6 +91,13 @@ function PaneContent({ pane, active }: { pane: DockPaneId; active: boolean }) {
 }
 
 function PaneBody({ pane }: { pane: DockPaneId }) {
+  if (isHostMode() && (pane === 'templates' || pane === 'transitions'))
+    return (
+      <p className="dock-pane-host-note">
+        The page that embeds Studio keeps one template at a time, so template sets and their
+        transitions are not available here.
+      </p>
+    );
   switch (pane) {
     case 'layers':
       return <LayerListPanel />;

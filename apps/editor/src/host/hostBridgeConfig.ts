@@ -1,4 +1,4 @@
-/** Pure host-mode detection and origin pinning for the host bridge (see docs/HOST_BRIDGE.md). */
+/** Host-mode detection and origin pinning for the host bridge (see docs/HOST_BRIDGE.md). */
 export interface HostBridgeConfig {
   /** Exact origin of the embedding page; every message in or out is pinned to it. */
   allowedOrigin: string;
@@ -48,4 +48,29 @@ export function resolveHostBridgeConfig(env: HostEnvironment): HostBridgeConfig 
     normalizeHostOrigin(env.referrer) ??
     normalizeHostOrigin(env.selfOrigin);
   return inferred ? { allowedOrigin: inferred } : null;
+}
+
+function currentHostBridgeConfig(): HostBridgeConfig | null {
+  if (typeof window === 'undefined') return null;
+  let inFrame = false;
+  try {
+    inFrame = window.parent !== window;
+  } catch {
+    inFrame = true;
+  }
+  return resolveHostBridgeConfig({
+    inFrame,
+    search: window.location.search,
+    hash: window.location.hash,
+    parentOrigin: window.location.ancestorOrigins?.[0] ?? null,
+    referrer: document.referrer,
+    selfOrigin: window.location.origin,
+  });
+}
+
+/** Resolved once at startup; null when Studio is not hosted. */
+export const hostBridgeConfig: HostBridgeConfig | null = currentHostBridgeConfig();
+
+export function isHostMode(): boolean {
+  return hostBridgeConfig !== null;
 }

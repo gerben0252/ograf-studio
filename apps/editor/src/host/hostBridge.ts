@@ -10,16 +10,16 @@ import { useEffect } from 'react';
 import { create } from 'zustand';
 import { getExportProfile, type ExportProfileMode } from '@ograf-editor/codegen';
 import type { Project } from '@ograf-editor/scene-model';
-import { useProjectStore } from '../state/projectStore';
+import { getActiveComposition, useProjectStore } from '../state/projectStore';
 import { useSelectionStore } from '../state/selectionStore';
 import { useTimelineStore } from '../state/timelineStore';
 import { useTestDataStore } from '../state/testDataStore';
 import { resetHistory } from '../state/historyStore';
 import { parseProjectSource } from '../state/fileIO';
 import { importOgrafFiles } from '../state/importOgraf';
-import { buildCertifiedExportPackage } from '../state/exportPackage';
+import { buildCertifiedProjectArtifacts } from '../state/exportPackage';
 import { certifyProject } from '../state/ografCompatibility';
-import { resolveHostBridgeConfig, type HostBridgeConfig } from './hostBridgeConfig';
+import { hostBridgeConfig, type HostBridgeConfig } from './hostBridgeConfig';
 import { parseHostOpenSeek, resolveHostOpenFrame } from './hostOpenSeek';
 import {
   buildHostFields,
@@ -30,7 +30,12 @@ import {
   type HostData,
 } from './hostPreviewData';
 
-export { normalizeHostOrigin, resolveHostBridgeConfig } from './hostBridgeConfig';
+export {
+  hostBridgeConfig,
+  isHostMode,
+  normalizeHostOrigin,
+  resolveHostBridgeConfig,
+} from './hostBridgeConfig';
 export type { HostBridgeConfig, HostEnvironment } from './hostBridgeConfig';
 
 export const HOST_BRIDGE_VERSION = 1;
@@ -49,31 +54,6 @@ export const HOST_CAPABILITIES = [
   'preview-data',
   'layout',
 ] as const;
-
-function currentHostBridgeConfig(): HostBridgeConfig | null {
-  if (typeof window === 'undefined') return null;
-  let inFrame = false;
-  try {
-    inFrame = window.parent !== window;
-  } catch {
-    inFrame = true;
-  }
-  return resolveHostBridgeConfig({
-    inFrame,
-    search: window.location.search,
-    hash: window.location.hash,
-    parentOrigin: window.location.ancestorOrigins?.[0] ?? null,
-    referrer: document.referrer,
-    selfOrigin: window.location.origin,
-  });
-}
-
-/** Resolved once at startup; null when Studio is not hosted. */
-export const hostBridgeConfig: HostBridgeConfig | null = currentHostBridgeConfig();
-
-export function isHostMode(): boolean {
-  return hostBridgeConfig !== null;
-}
 
 interface HostBridgeState {
   dirty: boolean;
@@ -224,13 +204,14 @@ export function startHostBridge(config: HostBridgeConfig): () => void {
 
   // Live preview data lives in the Data panel's test-value store, never in the project document.
   const applyHostValues = () => {
-    const values = hostData
-      ? hostValuesByFieldId(useProjectStore.getState().project, hostData)
-      : null;
+    const { project, activeCompositionId } = useProjectStore.getState();
+    const values = hostData ? hostValuesByFieldId(project, hostData) : null;
     const signature = JSON.stringify(values);
     if (signature === lastHostValues) return;
     lastHostValues = signature;
-    useTestDataStore.getState().setHostValues(values);
+    // The visual rules of the composition on the canvas run on the new values.
+    const composition = getActiveComposition(project, activeCompositionId);
+    useTestDataStore.getState().setHostValues(values, composition.layers, composition.dataFields);
   };
 
   const postFields = (force = false) => {
@@ -363,13 +344,23 @@ export function startHostBridge(config: HostBridgeConfig): () => void {
         ) as ExportProfileMode;
         const profile = getExportProfile(profileId);
         if (!profile) throw new Error(`Unknown export profile "${profileId}".`);
-        const result = await buildCertifiedExportPackage(project, composition, profile);
+        const warnings: string[] = [];
+        const { artifacts, compatibility } = await buildCertifiedProjectArtifacts(
+          project,
+          composition,
+          profile,
+          {
+            onFontWarnings: async (messages) => {
+              warnings.push(...messages);
+            },
+          },
+        );
         const files: Record<string, string | ArrayBuffer> = {
-          [result.manifestFileName]: JSON.stringify(result.manifest, null, 2),
-          'main.js': result.mainJs,
+          [artifacts.manifestFileName]: JSON.stringify(artifacts.manifest, null, 2),
+          'main.js': artifacts.mainJs,
         };
         const transfer: ArrayBuffer[] = [];
-        for (const resource of result.resources) {
+        for (const resource of artifacts.resources) {
           if (resource.base64) {
             const buffer = base64ToArrayBuffer(resource.data);
             files[resource.path] = buffer;
@@ -384,12 +375,10 @@ export function startHostBridge(config: HostBridgeConfig): () => void {
             ok: true,
             name: project.name,
             profile: profile.id,
-            manifestPath: result.manifestFileName,
+            manifestPath: artifacts.manifestFileName,
             files,
-            compatibility: {
-              valid: result.compatibility.valid,
-              errors: result.compatibility.errors,
-            },
+            compatibility: { valid: compatibility.valid, errors: compatibility.errors },
+            warnings,
           },
           transfer,
         );

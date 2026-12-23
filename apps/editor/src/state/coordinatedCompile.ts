@@ -7,6 +7,7 @@ import {
   type ExportProfile,
 } from '@ograf-editor/codegen';
 import { createComposition, type Asset } from '@ograf-editor/scene-model';
+import { isEmbedBuild } from '../host/embedBuild';
 import { componentLibraryFromTemplates } from './componentSetLibrary';
 import type { InstalledStudioPlugin } from './pluginSettingsStore';
 import { resolveProjectSetTemplate, type ProjectSetDocument } from './projectSet';
@@ -98,7 +99,7 @@ export async function buildCoordinatedFileArtifacts(
     );
   const fontWarnings = await resolveExportFonts(
     [...children.map(({ composition }) => composition), ...components],
-    { signal, shareEmbedded: true },
+    { signal, shareEmbedded: true, offline: isEmbedBuild() },
   );
   signal?.throwIfAborted();
   // Child thumbnails are captured outside the worker. Return just the new faces, not the projects.

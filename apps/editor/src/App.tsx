@@ -3,6 +3,7 @@ import { useEffect } from 'react';
 import { AppShell } from './layout/AppShell';
 import { useAutosave } from './state/useAutosave';
 import { useAgentBridge } from './state/agentBridge';
+import { isEmbedBuild } from './host/embedBuild';
 import { isHostMode, useHostBridge } from './host/hostBridge';
 import { suppressBrowserContextMenu } from './state/browserContextMenu';
 import { installSharedPlayoutAutoFollow } from './state/sharedPlayoutEditor';
@@ -14,7 +15,7 @@ function App() {
 
   useEffect(() => installEditorShortcuts(window), []);
   useEffect(() => suppressBrowserContextMenu(document), []);
-  useEffect(() => installSharedPlayoutAutoFollow(), []);
+  useEffect(() => (isEmbedBuild() ? undefined : installSharedPlayoutAutoFollow()), []);
 
   useAgentBridge();
 

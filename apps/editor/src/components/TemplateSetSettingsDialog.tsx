@@ -3,6 +3,8 @@ import { OutputLayerInput } from './OutputLayerInput';
 import { OUTPUT_LAYER_ERROR, resolveOutputLayer } from '@ograf-editor/scene-model';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { isEmbedBuild } from '../host/embedBuild';
+import { isHostMode } from '../host/hostBridgeConfig';
 import { useEditorWindow } from '../layout/EditorWindow';
 import { useProjectSetStore } from '../state/projectSetStore';
 import { createProjectSet, DEFAULT_PROJECT_SET_NAME } from '../state/projectSet';
@@ -218,6 +220,8 @@ function TemplateSetSettingsDialog() {
         : `Template · ${templateName}`;
   const query = search.trim().toLocaleLowerCase();
   const navigation = (Object.keys(SETTINGS_PAGES) as SettingsScope[])
+    // The host keeps one template, see projectSetStore.
+    .filter((itemScope) => itemScope !== 'template-set' || !isHostMode())
     .map((itemScope) => {
       const label =
         itemScope === 'studio'
@@ -238,7 +242,8 @@ function TemplateSetSettingsDialog() {
         name,
         pages: SETTINGS_PAGES[itemScope].filter(
           (page) =>
-            matchScope || `${page.label} ${page.keywords}`.toLocaleLowerCase().includes(query),
+            (page.id !== 'network' || !isEmbedBuild()) &&
+            (matchScope || `${page.label} ${page.keywords}`.toLocaleLowerCase().includes(query)),
         ),
       };
     })

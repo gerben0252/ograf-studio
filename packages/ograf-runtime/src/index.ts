@@ -139,6 +139,7 @@ export {
   isRuntimeCollectionLayerActive,
   runtimeCollectionItemSelection,
 } from './runtimeCollections';
+export { filterExposedData } from './dataExposure';
 export {
   mountTransitionLogicComposition,
   sharedLayerKey,

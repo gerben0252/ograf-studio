@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createId, type TestDataRundown } from '@ograf-editor/scene-model';
 import { useActiveComposition, useProjectStore } from '../state/projectStore';
 import { useTestDataStore } from '../state/testDataStore';
+import { isEmbedBuild } from '../host/embedBuild';
 import { usePlayoutControlsStore } from '../state/playoutControlsStore';
 import { useProjectSetStore } from '../state/projectSetStore';
 import { resolveProjectSetTemplate } from '../state/projectSet';
@@ -446,17 +447,19 @@ export function TestDataRundownPanel() {
             }}
           />
         </label>
-        <label>
-          JSON URL{' '}
-          <input
-            aria-label="Test data JSON URL"
-            value={url}
-            onChange={(event) => setUrl(event.target.value)}
-          />
-          <button type="button" onClick={() => void loadUrl()}>
-            Load
-          </button>
-        </label>
+        {isEmbedBuild() ? null : (
+          <label>
+            JSON URL{' '}
+            <input
+              aria-label="Test data JSON URL"
+              value={url}
+              onChange={(event) => setUrl(event.target.value)}
+            />
+            <button type="button" onClick={() => void loadUrl()}>
+              Load
+            </button>
+          </label>
+        )}
         <div>
           <button type="button" disabled={playing} onClick={() => save(false)}>
             Save as new

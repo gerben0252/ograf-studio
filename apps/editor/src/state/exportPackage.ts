@@ -6,6 +6,7 @@ import {
   withExportThumbnail,
   type ExportProfile,
 } from '@ograf-editor/codegen';
+import { isEmbedBuild } from '../host/embedBuild';
 import { reviewExportFonts, type ExportFontOptions } from './exportFonts';
 import { saveBlobToFile } from './fileIO';
 import {
@@ -84,7 +85,10 @@ export async function buildCertifiedProjectArtifacts(
   const snapshot = structuredClone(project);
   const snapshotComposition = structuredClone(composition);
   if (!options.skipFontResolution) {
-    const warnings = await resolveExportFonts([snapshotComposition], { signal });
+    const warnings = await resolveExportFonts([snapshotComposition], {
+      signal,
+      offline: isEmbedBuild(),
+    });
     await reviewExportFonts(warnings, options);
   }
   snapshot.compositions = snapshot.compositions.map((item) =>

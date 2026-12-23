@@ -6,6 +6,7 @@ import {
   isShaderPackPluginSnapshot,
   type StudioPluginSnapshot,
 } from '@ograf-editor/scene-model';
+import { isEmbedBuild } from '../host/embedBuild';
 import { isDomElement, useEditorWindow } from '../layout/EditorWindow';
 import { useProjectStore } from '../state/projectStore';
 import { parseStudioPluginFile } from '../state/rendererPluginBundles';
@@ -14,6 +15,7 @@ import {
   type StudioPluginUpdatePlan,
 } from '../state/pluginApplicationUpdates';
 import {
+  EMBED_PLUGINS_ONLY,
   rendererPluginReference,
   useRendererPluginSettingsStore,
   type InstalledStudioPlugin,
@@ -233,6 +235,10 @@ export function ConfigurationDialog({
     });
   };
   const browse = (previous: StudioPluginSnapshot | null) => {
+    if (isEmbedBuild()) {
+      setError(EMBED_PLUGINS_ONLY);
+      return;
+    }
     updateTarget.current = previous;
     setError('');
     input.current?.click();

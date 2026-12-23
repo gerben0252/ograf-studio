@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { CanvasPresentationBackground } from '@ograf-editor/scene-model';
+import { studioIndexedDb } from '../host/embedBuild';
 import { useProjectStore } from './projectStore';
 import { useProjectSetStore } from './projectSetStore';
 import { stopWebcamPresentation } from './webcamPreview';
@@ -102,7 +103,7 @@ export function createPresentationBackgroundStorage(): PresentationBackgroundSto
     database = new Promise<IDBDatabase>((resolve, reject) => {
       let factory: IDBFactory | undefined;
       try {
-        factory = globalThis.indexedDB;
+        factory = studioIndexedDb();
       } catch (error) {
         reject(error);
         return;

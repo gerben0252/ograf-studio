@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   createComposition,
   createFieldDefinition,
+  createLayerVisualRule,
   createProject,
   createTextLayer,
   type Composition,
@@ -14,6 +15,7 @@ import {
   hostValuesByFieldId,
   mergeHostData,
 } from './hostPreviewData';
+import { resolvePreviewFieldValue } from '../state/previewFieldValue';
 import { useTestDataStore } from '../state/testDataStore';
 
 function scorebug(): Composition {
@@ -127,6 +129,52 @@ describe('host preview data', () => {
     expect(byPath.sponsor).toMatchObject({ title: 'sponsor', bound: false });
     expect(byPath['players[].name']).toMatchObject({ key: 'players', bound: true });
     expect(buildHostFields(undefined)).toEqual([]);
+  });
+
+  it('leaves internal fields alone, which playout cannot set either', () => {
+    const secret = createFieldDefinition('text', {
+      key: 'secret',
+      defaultValue: 'own',
+      exposeToOgraf: false,
+    });
+    const home = createFieldDefinition('object', {
+      key: 'home',
+      defaultValue: { name: 'HOME', rank: 1 },
+      properties: [
+        createFieldDefinition('text', { key: 'name', defaultValue: 'HOME' }),
+        createFieldDefinition('integer', { key: 'rank', defaultValue: 1, exposeToOgraf: false }),
+      ],
+    });
+    const composition = createComposition({ dataFields: [secret, home] });
+    const project = createProject({
+      compositions: [composition],
+      mainCompositionId: composition.id,
+    });
+    const data = { secret: 'host', home: { name: 'AMS', rank: 9 } };
+    expect(hostValuesByFieldId(project, data)).toEqual({ [home.id]: { name: 'AMS', rank: 1 } });
+    expect(describeHostData(composition, data).unknown).toEqual(['secret']);
+    expect(buildHostFields(composition).map((field) => field.path ?? field.key)).toEqual([
+      'home',
+      'home.name',
+    ]);
+  });
+
+  it('counts a field that only a visual rule reads as bound', () => {
+    const alarm = createFieldDefinition('boolean', { key: 'alarm', defaultValue: false });
+    const layer = createTextLayer();
+    layer.visualRules = [createLayerVisualRule({ fieldId: alarm.id })];
+    const composition = createComposition({ dataFields: [alarm], layers: [layer] });
+    expect(buildHostFields(composition)).toMatchObject([{ key: 'alarm', bound: true }]);
+  });
+
+  it('shows host data as sent, without filling in field defaults', () => {
+    const [home] = scorebug().dataFields;
+    useTestDataStore.getState().setHostValues({ [home!.id]: { score: 3 } });
+    const value = useTestDataStore.getState().values[home!.id];
+    expect(resolvePreviewFieldValue(home, value)).toEqual({ score: 3 });
+    useTestDataStore.getState().setHostValues(null);
+    // A partial value typed in the Data panel still shows the defaults beside it.
+    expect(resolvePreviewFieldValue(home, { score: 3 })).toEqual({ name: 'HOME', score: 3 });
   });
 
   it('layers host values over Data panel test values without losing them', () => {

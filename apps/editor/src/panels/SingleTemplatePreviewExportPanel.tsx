@@ -102,6 +102,7 @@ import { usePreviewControlsPosition } from './usePreviewControlsPosition';
 import { usePreviewControlsInteraction } from './usePreviewControlsInteraction';
 import { didFinishPreviewEdit } from './previewControlsInteraction';
 import { PreviewError } from './PreviewError';
+import { isEmbedBuild } from '../host/embedBuild';
 import { SharedPlayoutLinks } from './SharedPlayoutLinks';
 import {
   hasSharedPlayoutContent,
@@ -2474,7 +2475,7 @@ export function SingleTemplatePreviewExportPanel() {
               )}
             </>
           )}
-          <SharedPlayoutLinks />
+          {isEmbedBuild() ? null : <SharedPlayoutLinks />}
         </CollapsibleSection>
       </div>
     </Panel>

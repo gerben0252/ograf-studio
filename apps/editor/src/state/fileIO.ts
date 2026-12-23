@@ -8,6 +8,7 @@ import {
 import { certifyProject } from './ografCompatibility';
 import JSZip from 'jszip';
 import type { ProjectSetDocument, ProjectSetArchiveProgress } from './projectSet';
+import { studioIndexedDb } from '../host/embedBuild';
 import { associateRecentDocument, rememberRecentDocument } from './recentDocuments';
 import { createProjectSetArchiveTask } from './projectSetArchiveTask';
 import {
@@ -103,11 +104,12 @@ function beginProjectSetAutosaveOperation(): () => boolean {
 
 function openProjectSetAutosaveDatabase(): Promise<IDBDatabase> {
   return (projectSetAutosaveDatabase ??= new Promise((resolve, reject) => {
-    if (typeof indexedDB === 'undefined') {
+    const factory = studioIndexedDb();
+    if (!factory) {
       reject(new Error('IndexedDB is unavailable.'));
       return;
     }
-    const request = indexedDB.open(PROJECT_SET_AUTOSAVE_DATABASE, 1);
+    const request = factory.open(PROJECT_SET_AUTOSAVE_DATABASE, 1);
     request.onupgradeneeded = () => {
       if (!request.result.objectStoreNames.contains(PROJECT_SET_AUTOSAVE_STORE))
         request.result.createObjectStore(PROJECT_SET_AUTOSAVE_STORE);

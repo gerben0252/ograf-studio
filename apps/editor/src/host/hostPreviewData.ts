@@ -3,7 +3,17 @@
  * Host data is a display-only override of the Data panel's test values: it never touches the
  * project document, so it cannot mark the project dirty, reach a save or export, or enter undo.
  */
-import type { Composition, FieldDefinition, FieldValue, Project } from '@ograf-editor/scene-model';
+import { compileDataExposure } from '@ograf-editor/codegen';
+import { filterExposedData } from '@ograf-editor/ograf-runtime';
+import {
+  fieldExposedToOgraf,
+  inspectDataFieldUsage,
+  isFieldExposedToOgraf,
+  type Composition,
+  type FieldDefinition,
+  type FieldValue,
+  type Project,
+} from '@ograf-editor/scene-model';
 
 export type HostData = Record<string, FieldValue>;
 
@@ -16,7 +26,7 @@ export interface HostFieldDescriptor {
   type: FieldDefinition['type'];
   title: string;
   required: boolean;
-  /** True when at least one layer binding (or runtime collection) reads this path. */
+  /** True when a layer binding, rule, modifier, function or runtime collection reads this path. */
   bound: boolean;
   default?: FieldValue;
 }
@@ -24,7 +34,7 @@ export interface HostFieldDescriptor {
 export interface HostDataReport {
   /** Top-level keys of the message that the project has a field for and binds on a layer. */
   keys: string[];
-  /** Top-level keys of the message that the project has no data field for. */
+  /** Top-level keys of the message that playout cannot set: no such field, or an internal one. */
   unknown: string[];
 }
 
@@ -57,7 +67,8 @@ export function hostComposition(project: Project): Composition | undefined {
 
 /**
  * Host data re-keyed to the Data panel's test-value store (field id -> value), for every
- * composition, so switching the active composition keeps showing live values.
+ * composition, so switching the active composition keeps showing live values. An internal field
+ * keeps its own value, as it does on air.
  */
 export function hostValuesByFieldId(
   project: Project,
@@ -65,10 +76,11 @@ export function hostValuesByFieldId(
 ): Record<string, FieldValue> {
   const values: Record<string, FieldValue> = {};
   if (!data) return values;
-  for (const composition of project.compositions)
+  for (const composition of project.compositions) {
+    const onAir = filterExposedData(data, compileDataExposure(composition.dataFields)) as HostData;
     for (const field of composition.dataFields)
-      if (Object.prototype.hasOwnProperty.call(data, field.key))
-        values[field.id] = data[field.key]!;
+      if (Object.hasOwn(onAir, field.key)) values[field.id] = onAir[field.key]!;
+  }
   return values;
 }
 
@@ -87,7 +99,14 @@ function boundPaths(composition: Composition): Map<string, string[][]> {
       const sourcePath = binding.sourcePath ?? [];
       add(binding.fieldId, field?.type === 'array' ? ['[]', ...sourcePath] : sourcePath);
     }
-  for (const collection of composition.runtimeCollections ?? []) add(collection.fieldId, []);
+  const usage = inspectDataFieldUsage({ compositions: [composition] } as Project);
+  for (const { fieldId, references } of usage.fields)
+    if (
+      references.some(
+        ({ kind, access }) => kind !== 'binding' && kind !== 'connection' && access !== 'write',
+      )
+    )
+      add(fieldId, []);
   return paths;
 }
 
@@ -108,7 +127,7 @@ export function buildHostFields(composition: Composition | undefined): HostField
   if (!composition) return [];
   const bindings = boundPaths(composition);
   const result: HostFieldDescriptor[] = [];
-  for (const root of composition.dataFields) {
+  for (const root of composition.dataFields.filter(fieldExposedToOgraf)) {
     const reads = bindings.get(root.id) ?? [];
     const visit = (node: FieldDefinition, path: string[], fallbackDefault: unknown) => {
       const defaultValue = (fallbackDefault !== undefined ? fallbackDefault : node.defaultValue) as
@@ -123,12 +142,12 @@ export function buildHostFields(composition: Composition | undefined): HostField
         ...(defaultValue !== undefined ? { default: defaultValue } : {}),
       });
       if (node.type === 'object')
-        for (const property of node.properties) {
+        for (const property of node.properties.filter(isFieldExposedToOgraf)) {
           const parentDefault = isRecord(defaultValue) ? defaultValue[property.key] : undefined;
           visit(property, [...path, property.key], parentDefault);
         }
       else if (node.type === 'array' && node.items?.type === 'object')
-        for (const property of node.items.properties)
+        for (const property of node.items.properties.filter(isFieldExposedToOgraf))
           visit(property, [...path, '[]', property.key], undefined);
     };
     visit(root, [], undefined);
@@ -136,7 +155,7 @@ export function buildHostFields(composition: Composition | undefined): HostField
   return result;
 }
 
-/** Which keys of an incoming `data` message the project binds, and which it has no field for. */
+/** Which keys of an incoming `data` message the project binds, and which playout cannot set. */
 export function describeHostData(
   composition: Composition | undefined,
   incoming: HostData | null,
@@ -148,7 +167,7 @@ export function describeHostData(
   const unknown: string[] = [];
   for (const key of Object.keys(incoming)) {
     const field = composition.dataFields.find((candidate) => candidate.key === key);
-    if (!field) unknown.push(key);
+    if (!field || !fieldExposedToOgraf(field)) unknown.push(key);
     else if (bindings.has(field.id)) keys.push(key);
   }
   return { keys, unknown };

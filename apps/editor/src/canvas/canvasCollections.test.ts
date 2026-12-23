@@ -11,7 +11,9 @@ import { resolveEffectiveElement } from '../state/dataBinding';
 import {
   collectionGhostsByLayer,
   collectionInstanceId,
-  collectionPreviewCounts,
+  collectionPreviewRows,
+  collectionPrototypeValues,
+  collectionRowKey,
   compileCanvasDescriptor,
 } from './canvasCollections';
 
@@ -66,37 +68,74 @@ function rosterComposition(defaultValue: unknown[] = [{ name: 'Ada' }, { name: '
 }
 
 describe('canvas runtime collections', () => {
-  it('counts rendered items from test values, host data, or defaults, truncated to capacity', () => {
+  const slots = (rows: ReturnType<typeof collectionPreviewRows>) =>
+    rows.map((row) => [row.slot, row.itemIndex]);
+
+  it('shows the items of test values, host data or defaults, truncated to capacity', () => {
     const { composition, field } = rosterComposition();
-    expect(collectionPreviewCounts(composition, {}).get('roster-rows')).toBe(2);
+    expect(slots(collectionPreviewRows(composition, {}))).toEqual([
+      [0, 0],
+      [1, 1],
+    ]);
+    const full = { [field.id]: [{ name: 'a' }, { name: 'b' }, { name: 'c' }, { name: 'd' }] };
+    expect(slots(collectionPreviewRows(composition, full))).toEqual([
+      [0, 0],
+      [1, 1],
+      [2, 2],
+    ]);
+    expect(collectionPreviewRows(composition, { [field.id]: [] })).toEqual([]);
+  });
+
+  it('shows sorted and paged items in the slots they take on air', () => {
+    const { composition, field, plate, label, footer } = rosterComposition();
+    const values = { [field.id]: [{ name: 'c' }, { name: 'a' }, { name: 'd' }, { name: 'b' }] };
+    Object.assign(composition.runtimeCollections[0]!, {
+      sortPath: ['name'],
+      sortDirection: 'ascending',
+      pageSize: 2,
+    });
+    const rows = collectionPreviewRows(composition, values);
+    expect(slots(rows)).toEqual([
+      [0, 1],
+      [1, 3],
+    ]);
+    // The prototype shows the item of slot 0; layers outside the collection keep the whole list.
+    const prototypeValues = collectionPrototypeValues(composition, rows);
+    expect([...prototypeValues.keys()]).toEqual([plate.id, label.id]);
+    expect(prototypeValues.has(footer.id)).toBe(false);
     expect(
-      collectionPreviewCounts(composition, {
-        [field.id]: [{ name: 'a' }, { name: 'b' }, { name: 'c' }, { name: 'd' }],
-      }).get('roster-rows'),
-    ).toBe(3);
-    expect(collectionPreviewCounts(composition, { [field.id]: [] }).get('roster-rows')).toBe(0);
+      resolveEffectiveElement(label, prototypeValues.get(label.id)!, [], composition.dataFields),
+    ).toMatchObject({ content: 'a' });
   });
 
   it('paints ghost rows item-major right after the last prototype layer', () => {
     const { composition, field, plate, label } = rosterComposition();
-    const ghosts = collectionGhostsByLayer(composition, {
-      [field.id]: [{ name: 'a' }, { name: 'b' }, { name: 'c' }],
-    });
+    const ghostsOf = (items: Array<{ name: string }>) =>
+      collectionGhostsByLayer(
+        composition,
+        collectionPreviewRows(composition, { [field.id]: items }),
+      );
+    const ghosts = ghostsOf([{ name: 'a' }, { name: 'b' }, { name: 'c' }]);
     expect([...ghosts.keys()]).toEqual([label.id]);
-    expect(ghosts.get(label.id)!.map((ghost) => [ghost.id, ghost.index, ghost.offset.y])).toEqual([
+    expect(ghosts.get(label.id)!.map((ghost) => [ghost.id, ghost.slot, ghost.offset.y])).toEqual([
       [collectionInstanceId('roster-rows', 1, plate.id), 1, 50],
       [collectionInstanceId('roster-rows', 1, label.id), 1, 50],
       [collectionInstanceId('roster-rows', 2, plate.id), 2, 100],
       [collectionInstanceId('roster-rows', 2, label.id), 2, 100],
     ]);
     // One item (or none) is just the editable prototype.
-    expect(collectionGhostsByLayer(composition, { [field.id]: [{ name: 'a' }] }).size).toBe(0);
-    expect(collectionGhostsByLayer(composition, { [field.id]: [] }).size).toBe(0);
+    expect(ghostsOf([{ name: 'a' }]).size).toBe(0);
+    expect(ghostsOf([]).size).toBe(0);
   });
 
-  it('compiles the prototype as item 0 under its own ids, followed by offset instances', () => {
-    const { composition, backdrop, plate, label, footer } = rosterComposition();
-    const descriptor = compileCanvasDescriptor(composition);
+  it('compiles the prototype as slot 0 under its own ids, followed by offset instances', () => {
+    const { composition, field, backdrop, plate, label, footer } = rosterComposition();
+    const compiled = (items: Array<{ name: string }>) =>
+      compileCanvasDescriptor(
+        composition,
+        collectionRowKey(collectionPreviewRows(composition, { [field.id]: items })),
+      );
+    const descriptor = compiled([{ name: 'a' }, { name: 'b' }, { name: 'c' }]);
     expect(descriptor.layers.map((layer) => layer.id)).toEqual([
       backdrop.id,
       plate.id,
@@ -108,14 +147,23 @@ describe('canvas runtime collections', () => {
       footer.id,
     ]);
     const prototypeLabel = descriptor.layers[2]!;
-    expect(prototypeLabel.collectionItem).toBeUndefined();
+    expect(prototypeLabel.collectionItem).toMatchObject({ slot: 0, prototypeLayerId: label.id });
     expect(prototypeLabel.clipParentId).toBe(plate.id);
     const secondLabel = descriptor.layers[4]!;
     expect(secondLabel.clipParentId).toBe(collectionInstanceId('roster-rows', 1, plate.id));
-    expect(secondLabel.bindings[0]!.itemIndex).toBe(1);
+    expect(secondLabel.collectionItem).toMatchObject({ slot: 1 });
     expect(secondLabel.keyframes[0]!.transform.y).toBe(
       prototypeLabel.keyframes[0]!.transform.y + 50,
     );
+    // Without items the author still has the prototype to work on, but no other row.
+    const empty = compiled([]);
+    expect(empty.layers.map((layer) => layer.id)).toEqual([
+      backdrop.id,
+      plate.id,
+      label.id,
+      footer.id,
+    ]);
+    expect(empty.layers[2]!.collectionItem).toBeUndefined();
   });
 
   it('binds a ghost row to its own array item', () => {
@@ -124,7 +172,13 @@ describe('canvas runtime collections', () => {
     expect(resolveEffectiveElement(label, values, [], composition.dataFields)).toMatchObject({
       content: 'Ada',
     });
-    expect(resolveEffectiveElement(label, values, [], composition.dataFields, [], 1)).toMatchObject(
+    const [ghost] = collectionGhostsByLayer(
+      composition,
+      collectionPreviewRows(composition, values),
+    )
+      .get(label.id)!
+      .filter(({ prototype }) => prototype.id === label.id);
+    expect(resolveEffectiveElement(label, ghost!.values, [], composition.dataFields)).toMatchObject(
       { content: 'Grace' },
     );
   });

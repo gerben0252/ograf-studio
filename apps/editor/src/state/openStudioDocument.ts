@@ -5,7 +5,7 @@ import { resetHistory } from './historyStore';
 import { usePaneRequestStore } from './paneRequestStore';
 import { resolveProjectSetTemplate } from './projectSet';
 import { syncProjectSetPreviewControls } from './projectSetSession';
-import { useProjectSetStore } from './projectSetStore';
+import { assertTemplateSetAllowed, useProjectSetStore } from './projectSetStore';
 import { useProjectStore } from './projectStore';
 import { useSelectionStore } from './selectionStore';
 import type { StudioDocument } from './studioDocument';
@@ -15,6 +15,7 @@ import { attachStudioDocumentFile } from './saveStudioDocument';
 
 /** Shared File/Presenter open path. The caller owns replacement confirmation and status display. */
 export function applyOpenedStudioDocument(opened: StudioDocument): string {
+  if (opened.kind === 'template-set') assertTemplateSetAllowed();
   const projects = useProjectStore.getState();
   const session = useProjectSetStore.getState();
   useTestDataStore.getState().resetAll();

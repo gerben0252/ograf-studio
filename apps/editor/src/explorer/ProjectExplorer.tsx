@@ -6,6 +6,7 @@ import {
   useStartupSettingsDraft,
 } from '../components/StartupSettingsFields';
 import { useMovableDialog } from '../components/useMovableDialog';
+import { isEmbedBuild } from '../host/embedBuild';
 import { STUDIO_BUILD_DATE, STUDIO_BUILD_REVISION, STUDIO_VERSION } from '../state/buildInfo';
 import { openStudioDocumentFromFile } from '../state/fileIO';
 import { runDiscreteHistoryStep } from '../state/historyStore';
@@ -763,7 +764,7 @@ export function ProjectExplorer({ request }: { request: StartupRequest }) {
                 count,
               ),
             )}
-            {offersExamples && (
+            {offersExamples && !isEmbedBuild() && (
               <>
                 <h2>Source</h2>
                 {railButton('On this computer', inLibrary && source === 'local', () => {

@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { isEmbedBuild } from '../host/embedBuild';
 import { loadBundledStudioPlugins, type BundledStudioPluginLoad } from './bundledStudioPlugins';
 import {
   rendererPluginKey,
@@ -187,6 +188,15 @@ function indexedDbCatalog(): RendererPluginCatalogStorage {
     },
   };
 }
+
+/** The embed build keeps no plugins of its own: each load starts from the included ones. */
+const noLocalCatalog: RendererPluginCatalogStorage = {
+  list: async () => [],
+  save: async () => undefined,
+  remove: async () => undefined,
+};
+
+export const EMBED_PLUGINS_ONLY = 'This embedded Studio only runs its included plugins.';
 
 export function createRendererPluginSettingsStore(
   catalog: RendererPluginCatalogStorage,
@@ -382,6 +392,7 @@ export function createRendererPluginSettingsStore(
       }
     },
     async install(snapshot) {
+      if (isEmbedBuild()) throw new Error(EMBED_PLUGINS_ONLY);
       const errors = validateStudioPluginSnapshot(snapshot);
       if (errors.length) throw new Error(errors.join('\n'));
       const previousInstallation = installationQueue;
@@ -554,8 +565,8 @@ function canonicalMetadata(value: unknown): unknown {
 }
 
 export const useRendererPluginSettingsStore = createRendererPluginSettingsStore(
-  indexedDbCatalog(),
-  browserPreferences(),
+  isEmbedBuild() ? noLocalCatalog : indexedDbCatalog(),
+  isEmbedBuild() ? undefined : browserPreferences(),
   loadBundledStudioPlugins,
 );
 

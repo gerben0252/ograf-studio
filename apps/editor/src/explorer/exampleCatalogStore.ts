@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { isEmbedBuild } from '../host/embedBuild';
 import { EMPTY_EXAMPLE_CATALOG, mergeExampleCatalogs, type ExampleCatalog } from './exampleCatalog';
 import {
   BUILTIN_CATALOG_PATH,
@@ -16,7 +17,7 @@ const REFRESH_AFTER_MS = 5 * 60_000;
 let fileCache: Promise<ExampleFileCache | null> | undefined;
 /** One saved-files store for the session; `null` where the browser offers none. */
 export function exampleFileCache(): Promise<ExampleFileCache | null> {
-  return (fileCache ??= openExampleFileCache());
+  return (fileCache ??= isEmbedBuild() ? Promise.resolve(null) : openExampleFileCache());
 }
 
 async function savedIds(catalog: ExampleCatalog): Promise<ReadonlySet<string>> {
@@ -61,6 +62,7 @@ export const useExampleCatalogStore = create<{
       ]);
       const shipped = builtin ?? EMPTY_EXAMPLE_CATALOG;
       await show(mergeExampleCatalogs(shipped, saved ?? EMPTY_EXAMPLE_CATALOG), get().online);
+      if (isEmbedBuild()) return; // the shipped examples only
       const current = await fetchCatalog(ONLINE_CATALOG_URL, 'online', fetcher, cache);
       if (current) {
         refreshedAt = Date.now();

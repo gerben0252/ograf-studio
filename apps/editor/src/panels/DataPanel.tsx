@@ -25,6 +25,7 @@ import {
 } from '@ograf-editor/codegen';
 import { useActiveComposition, useProjectStore } from '../state/projectStore';
 import { useTestDataStore, type TestValue } from '../state/testDataStore';
+import { isEmbedBuild } from '../host/embedBuild';
 import { useHostBridgeStore } from '../host/hostBridge';
 import { fieldStructureForNodosType, useNodosTypes } from '../state/nodosTypes';
 import { resolvePreviewFieldValue } from '../state/previewFieldValue';
@@ -96,7 +97,7 @@ type DataTab =
   | 'test-data'
   | 'schema';
 
-const DATA_TABS: Array<{ id: DataTab; label: string; intro: string }> = [
+const ALL_DATA_TABS: Array<{ id: DataTab; label: string; intro: string }> = [
   {
     id: 'fields',
     label: 'Fields',
@@ -142,6 +143,9 @@ const DATA_TABS: Array<{ id: DataTab; label: string; intro: string }> = [
     intro: 'What playout sees: the data form and actions this graphic declares.',
   },
 ];
+
+/** Data connections poll other servers; in the embed build only the host sends data. */
+const DATA_TABS = ALL_DATA_TABS.filter(({ id }) => id !== 'connections' || !isEmbedBuild());
 
 const DATA_TAB_STORAGE_KEY = 'ograf-studio:data-tab';
 

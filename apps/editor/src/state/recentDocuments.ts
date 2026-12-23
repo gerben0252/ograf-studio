@@ -1,4 +1,5 @@
 import { randomUuid } from '@ograf-editor/scene-model';
+import { studioIndexedDb } from '../host/embedBuild';
 import type { StudioDocument } from './studioDocument';
 import {
   assertSupportedStudioDocumentName,
@@ -69,7 +70,12 @@ export function updatedRecentDocuments(
 
 function database(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DATABASE, 1);
+    const factory = studioIndexedDb();
+    if (!factory) {
+      reject(new Error('Recent document storage is unavailable.'));
+      return;
+    }
+    const request = factory.open(DATABASE, 1);
     request.onupgradeneeded = () => request.result.createObjectStore(STORE, { keyPath: 'id' });
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
