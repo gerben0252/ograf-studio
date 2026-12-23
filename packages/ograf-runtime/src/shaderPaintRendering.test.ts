@@ -3,6 +3,8 @@ import {
   createRectangleLayer,
   createTextLayer,
   createShaderElement,
+  createChartElement,
+  createImageSequenceElement,
   type Element,
 } from '@ograf-editor/scene-model';
 const mocks = vi.hoisted(() => ({
@@ -89,6 +91,57 @@ beforeEach(() => {
 });
 
 describe('shader fill content lifecycle', () => {
+  it('retains the image sequence clock separately from shader time across paint edits', async () => {
+    const mask = { ready: Promise.resolve(), update: vi.fn(async () => null), dispose: vi.fn() };
+    mocks.mask.mockReturnValue(mask);
+    const { container, native } = fixture();
+    const fill = createShaderElement();
+    const element = createImageSequenceElement({ frames: ['frame-1.png', 'frame-2.png'], fill });
+    mountShaderPaintContent(container, element, {}, native);
+    await waitForShaderPaintContentReady(container);
+
+    const frame = { imageSequenceFrameRate: 50, imageSequenceSourceFrame: 2 };
+    renderShaderPaintAtTime(container, 4000, 0, frame);
+    await waitForShaderPaintContentReady(container);
+    expect(native.renderAtTime.mock.lastCall?.[2]).toBe(0);
+    expect(native.renderAtTime.mock.lastCall?.[3]).toEqual(frame);
+    expect(mocks.draw.mock.lastCall?.[1]).toBe(4000);
+
+    updateShaderPaintContent(container, { ...element, fill: { ...fill, speed: 2 } }, {});
+    await waitForShaderPaintContentReady(container);
+    expect(native.renderAtTime.mock.lastCall?.[2]).toBe(0);
+    expect(native.renderAtTime.mock.lastCall?.[3]).toEqual(frame);
+    expect(mocks.draw.mock.lastCall?.[1]).toBe(4000);
+    disposeShaderPaintContent(container);
+  });
+
+  it('keeps chart grid below native shader marks and foreground labels above them', async () => {
+    const mask = {
+      ready: Promise.resolve(),
+      update: vi.fn(async () => ({}) as HTMLCanvasElement),
+      dispose: vi.fn(),
+    };
+    mocks.mask.mockReturnValue(mask);
+    const { container, native } = fixture();
+    const element = createChartElement({ fill: createShaderElement() });
+    mountShaderPaintContent(container, element, {}, native);
+    await waitForShaderPaintContentReady(container);
+    const visual = container.children[0] as HTMLElement;
+    const base = [...visual.children].find(
+      (child) => (child as HTMLElement).dataset.ografShaderBase,
+    ) as HTMLElement;
+    const paint = [...visual.children].find(
+      (child) => (child as HTMLElement).dataset.ografShaderSlotHost === 'fill',
+    ) as HTMLElement;
+    expect(base.style.zIndex).toBe('auto');
+    expect(paint.style.zIndex).toBe('1');
+    expect(native.render.mock.calls[0]?.[1]).toMatchObject({ type: 'chart', fill: 'transparent' });
+    container.dataset.ografChartAnimationFrame = '7';
+    renderShaderPaintAtTime(container, 1000);
+    await waitForShaderPaintContentReady(container);
+    expect(base.dataset.ografChartAnimationFrame).toBe('7');
+    disposeShaderPaintContent(container);
+  });
   it('updates independent slot uniforms without invalidating native layout or coverage', async () => {
     const mask = { ready: Promise.resolve(), update: vi.fn(async () => null), dispose: vi.fn() };
     mocks.mask.mockReturnValue(mask);

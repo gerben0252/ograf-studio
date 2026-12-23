@@ -1,4 +1,5 @@
 import type { AgentAreaReference, ProviderToolDefinition } from '@ograf-editor/agent-tools';
+import type { AuthoringPrompt } from '@ograf-editor/scene-model';
 
 export interface ChatAmbientContext {
   selection?: { layerIds: string[]; primaryLayerId?: string | null };
@@ -50,6 +51,8 @@ export interface ProviderRequest {
   model?: string;
   messages: AgentMessage[];
   tools: ProviderToolDefinition[];
+  /** Planned reply reservation; API adapters pass it as their output-token ceiling. */
+  maxOutputTokens?: number;
   signal: AbortSignal;
 }
 
@@ -68,7 +71,25 @@ export type ChatServerEvent =
       message?: string;
     }
   | { type: 'chat.external'; active: boolean }
-  | { type: 'chat.turn.start'; turnId: string }
+  | {
+      type: 'chat.turn.start';
+      turnId: string;
+      authoringPrompt?: { projectId: string; prompt: AuthoringPrompt; revision: number };
+    }
+  | {
+      type: 'chat.context';
+      turnId: string;
+      model: string;
+      contextWindowTokens: number;
+      historyBudgetTokens: number;
+      toolPageTokens: number;
+      estimatedInputTokens: number;
+      source: 'provider' | 'override' | 'fallback';
+      omittedMessages: number;
+      historyResultId?: string;
+      estimated: true;
+      message: string;
+    }
   | {
       type: 'chat.progress';
       turnId: string;

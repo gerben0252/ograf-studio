@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   createFieldDefinition,
   createCornerRadii,
+  createDefaultTransform,
   createLayerKeyframe,
   createLayerOfKind,
   createLayerPropertyKeyframe,
@@ -37,6 +38,27 @@ describe('renderCompositionFrameSvg', () => {
     expect(result.svg).toContain('width="1920"');
   });
 
+  it('samples the path width in the graphic and its alpha masks but excludes it from geometric masks', () => {
+    const project = createProject();
+    const composition = project.compositions[0]!;
+    const path = createLayerOfKind('path');
+    const target = createLayerOfKind('rectangle');
+    for (const layer of [path, target])
+      layer.keyframes = [createLayerKeyframe(0, createDefaultTransform())];
+    if (path.element.type !== 'path') throw new Error('Expected a path.');
+    path.element.strokeColor = '#123456';
+    path.animationTracks.strokeWidth = [
+      createLayerPropertyKeyframe(0, 1.7, { easing: 'linear' }),
+      createLayerPropertyKeyframe(8, 3, { easing: 'linear' }),
+    ];
+    target.mask = { mode: 'alpha', sourceLayerId: path.id, inverted: false };
+    composition.layers.push(path, target);
+    const svg = () => renderCompositionFrameSvg(project, composition.id, 4).svg;
+    expect(svg().match(/stroke="#123456" stroke-width="2.35"/g)).toHaveLength(2);
+    target.mask.mode = 'path';
+    expect(svg().match(/stroke="#123456" stroke-width="2.35"/g)).toHaveLength(1);
+  });
+
   it('renders sampled text stroke behind the SVG glyph fill', () => {
     const project = createProject();
     const composition = project.compositions[0]!;
@@ -70,6 +92,37 @@ describe('renderCompositionFrameSvg', () => {
     expect(svg).toContain('paint-order="stroke fill"');
   });
 
+  it('renders the deterministic typewriter prefix for the requested frame', () => {
+    const project = createProject();
+    const composition = project.compositions[0]!;
+    const layer = createLayerOfKind('text');
+    if (layer.element.type !== 'text') throw new Error('Expected a text layer.');
+    layer.element.content = 'ABCD';
+    layer.element.textAnimation = {
+      ...layer.element.textAnimation,
+      type: 'typewriter',
+      durationFrames: 10,
+      cursor: 'none',
+    };
+    layer.keyframes = [
+      createLayerKeyframe(0, {
+        x: 0,
+        y: 0,
+        width: 400,
+        height: 80,
+        rotation: 0,
+        opacity: 1,
+        transformOriginX: 0.5,
+        transformOriginY: 0.5,
+      }),
+    ];
+    composition.layers.push(layer);
+
+    const { svg } = renderCompositionFrameSvg(project, composition.id, 5);
+    expect(svg).toContain('AB');
+    expect(svg).not.toContain('ABCD');
+  });
+
   it('samples image sequences from the composition clock and clamps the frame range', () => {
     const project = createProject();
     const composition = project.compositions[0]!;
@@ -93,6 +146,29 @@ describe('renderCompositionFrameSvg', () => {
 
     expect(renderCompositionFrameSvg(project, composition.id, 1).svg).toContain('/second.png');
     expect(renderCompositionFrameSvg(project, composition.id, 999).frame).toBe(24);
+  });
+
+  it('renders a delayed sequence and samples Source Frame keys on the timeline', () => {
+    const project = createProject();
+    const composition = project.compositions[0]!;
+    const layer = createLayerOfKind('image-sequence');
+    if (layer.element.type !== 'image-sequence') throw new Error('Expected an image sequence.');
+    layer.element.frames = ['/first.png', '/second.png', '/third.png'];
+    layer.element.fps = composition.frameRate;
+    layer.element.startFrame = 4;
+    layer.keyframes = [createLayerKeyframe(0, createDefaultTransform())];
+    composition.layers.push(layer);
+
+    expect(renderCompositionFrameSvg(project, composition.id, 3).svg).toContain('/first.png');
+    expect(renderCompositionFrameSvg(project, composition.id, 5).svg).toContain('/second.png');
+
+    layer.animationTracks.sourceFrame = [
+      createLayerPropertyKeyframe(0, 3, { easing: 'linear' }),
+      createLayerPropertyKeyframe(8, 1, { easing: 'linear' }),
+    ];
+    expect(renderCompositionFrameSvg(project, composition.id, 0).svg).toContain('/third.png');
+    expect(renderCompositionFrameSvg(project, composition.id, 4).svg).toContain('/second.png');
+    expect(renderCompositionFrameSvg(project, composition.id, 8).svg).toContain('/first.png');
   });
 
   it('renders gradient fills and rounded clip-parent masks', () => {

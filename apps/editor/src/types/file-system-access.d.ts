@@ -4,8 +4,10 @@ export {};
 
 declare global {
   interface FileSystemFileHandle {
+    readonly name: string;
     getFile(): Promise<File>;
     createWritable(): Promise<FileSystemWritableFileStream>;
+    requestPermission?(options: { mode: 'read' | 'readwrite' }): Promise<PermissionState>;
   }
 
   interface FileSystemWritableFileStream {

@@ -1,12 +1,34 @@
-import { getFontEmbedCSS, toCanvas } from 'html-to-image';
-import { hasLoadedProjectFont, projectFontFaceCss, withProjectFonts } from './projectFonts';
-import { captureMaskedCanvas } from './maskedCapture';
+import { measureTextPaint } from './textPaintMeasurement';
+import {
+  compareWithReference,
+  type CaptureComparison,
+  type CaptureReference,
+} from './captureComparison';
+import { declareFontFaces, usedFontFaceCss } from '@ograf-editor/ograf-runtime/src/fontEmbedding';
+import {
+  acquireProjectFonts,
+  hasLoadedProjectFont,
+  projectFontFaceCss,
+  withProjectFonts,
+} from './projectFonts';
+import { picturesFromCopies, type FrameCopy } from './frameCopies';
+import { createLiveElementCapture } from './liveElementCapture';
+import { selfStyledCapture, selfStyledCaptureObstacle } from './selfStyledCapture';
+import { awaitExportOperation } from './exportAbort';
+import { captureViewportCanvas } from './viewportCapture';
+import {
+  assertStudioRendererPluginsAllowed,
+  useRendererPluginSettingsStore,
+  type InstalledRendererPlugin,
+} from './pluginSettingsStore';
+import { resolveStudioRendererComposition } from './studioRendererResolution';
 import { compileDescriptor, type CompiledLayer } from '@ograf-editor/codegen';
 import {
-  applyLayerEffectsFilter,
   applyAnimatedPaint,
   applyCompiledClipPaths,
   applyCompiledMasks,
+  applyCompiledLayerVisualState,
+  applyCompositionFrameLayout,
   disposeElementContent,
   expandRuntimeCollections,
   isRuntimeCollectionLayerActive,
@@ -15,16 +37,23 @@ import {
   resolveBoundElement,
   setLottieDeterministicRendering,
   shaderBackingSizeForLayer,
+  shaderContextCounts,
   shaderStrokePaddingForLayer,
   sampleCompiledLayerVisualState,
   waitForElementContentReady,
   compiledLoopElapsedFrames,
   renderPatternAtElapsed,
+  compositionHasBackdropBlur,
+  setCompositionBackdropRoot,
+  visualRuleLayerVisible,
 } from '@ograf-editor/ograf-runtime';
 import {
+  computeKeyframeFrames,
   getLayerTransformAtFrame,
+  getCompositionOutputRect,
   getLayerPropertyValueAtFrame,
   getTotalFrames,
+  imageSequenceFrameIndex,
   isTransformClippedBy,
   valueAtSourcePath,
   type Asset,
@@ -33,6 +62,7 @@ import {
   type FieldValue,
   type Project,
   type TextElement,
+  type TextPaintMeasurement,
   resolveElementAssetReferences,
 } from '@ograf-editor/scene-model';
 
@@ -41,8 +71,12 @@ export function resolveCaptureElement(
   layer: CompiledLayer,
   data: Record<string, unknown>,
   composition: Composition,
+  imageNameSources?: Readonly<Record<string, string>>,
 ): Element {
-  return resolveElementAssetReferences(resolveBoundElement(layer, data), composition.assets);
+  return resolveElementAssetReferences(
+    resolveBoundElement(layer, data, undefined, imageNameSources),
+    composition.assets,
+  );
 }
 
 export interface AgentCaptureRequest {
@@ -53,6 +87,8 @@ export interface AgentCaptureRequest {
   maxDimension: number;
   matte: string;
   dataOverrides?: Record<string, FieldValue>;
+  /** A picture to compare the composition capture with. */
+  reference?: CaptureReference;
 }
 
 export interface AgentCaptureResult {
@@ -62,6 +98,7 @@ export interface AgentCaptureResult {
   height: number;
   originalWidth: number;
   originalHeight: number;
+  comparison?: CaptureComparison;
   resolvedFonts: Array<{
     layerId: string;
     layerName: string;
@@ -107,7 +144,7 @@ export interface AgentMeasureTextRequest {
   frame: number;
 }
 
-export interface AgentMeasureTextResult {
+export interface AgentMeasureTextResult extends Partial<TextPaintMeasurement> {
   layerId: string;
   layerName: string;
   frame: number;
@@ -235,34 +272,89 @@ async function resolvedFonts(
   );
 }
 
-async function waitForRenderableDom(root: HTMLElement): Promise<void> {
+async function waitForRenderableDom(root: HTMLElement, signal?: AbortSignal): Promise<void> {
   // A certified package may reference sidecar font URLs that are intentionally unavailable while
   // its module is exercised from a temporary blob URL. Do not let one such pending face block all
   // subsequent editor captures forever; the editor's imported data-URI face is already available.
-  await Promise.race([
-    document.fonts.ready,
-    new Promise<void>((resolve) => window.setTimeout(resolve, 1_000)),
-  ]);
-  const images = [...root.querySelectorAll('img')];
-  await Promise.all(
-    images.map((image) => {
-      if (image.complete) return Promise.resolve();
-      return new Promise<void>((resolve) => {
-        image.addEventListener('load', () => resolve(), { once: true });
-        image.addEventListener('error', () => resolve(), { once: true });
-      });
-    }),
+  signal?.throwIfAborted();
+  await awaitExportOperation(
+    Promise.race([
+      document.fonts.ready,
+      new Promise<void>((resolve) => window.setTimeout(resolve, 1_000)),
+    ]),
+    signal,
   );
-  await new Promise<void>((resolve) =>
-    requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+  const images = [...root.querySelectorAll('img')];
+  await awaitExportOperation(
+    Promise.all(
+      images.map((image) => {
+        if (image.complete) return Promise.resolve();
+        return new Promise<void>((resolve) => {
+          const options = { once: true, signal };
+          image.addEventListener('load', () => resolve(), options);
+          image.addEventListener('error', () => resolve(), options);
+        });
+      }),
+    ),
+    signal,
+  );
+  await awaitExportOperation(
+    new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    ),
+    signal,
   );
 }
 
+/** Time an export has spent waiting on Steps. Loops and on-air clocks keep running through it. */
+export interface CaptureHold {
+  /** Frames held so far, on every Step. */
+  frames: number;
+  /** Frames held so far on Steps at or after the given composition frame. */
+  since(frame: number): number;
+}
+
+const captureFrameRenders = new WeakMap<
+  HTMLElement,
+  (frame?: number, hold?: CaptureHold) => void
+>();
+
 /** Layout/font settling may enqueue another shader frame; the PNG must use that completed draw. */
-export async function settleCaptureContent(root: HTMLElement): Promise<void> {
-  await waitForElementContentReady(root);
-  await waitForRenderableDom(root);
-  await waitForElementContentReady(root);
+export async function settleCaptureContent(root: HTMLElement, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  await awaitExportOperation(waitForElementContentReady(root), signal);
+  await waitForRenderableDom(root, signal);
+  // Font/image readiness can change intrinsic layout. Re-evaluate from authored samples so
+  // repeated captures never accumulate a previous frame's modifier/path transforms.
+  signal?.throwIfAborted();
+  captureFrameRenders.get(root)?.();
+  await awaitExportOperation(waitForElementContentReady(root), signal);
+}
+
+/** The same frame geometry pipeline used by Studio and exported playback, including hidden sources. */
+export function resolveCaptureFrameLayout(
+  descriptor: ReturnType<typeof compileDescriptor>,
+  frame: number,
+  data: Record<string, unknown>,
+  elements?: Map<string, HTMLElement>,
+  hold?: CaptureHold,
+): Map<string, ReturnType<typeof sampleCompiledLayerVisualState>> {
+  const states = new Map(
+    descriptor.layers.map((layer) => {
+      const state = sampleCompiledLayerVisualState(
+        layer,
+        frame,
+        compiledLoopElapsedFrames(descriptor, layer, frame, hold ? (from) => hold.since(from) : 0),
+        data,
+      );
+      state.isVisible =
+        visualRuleLayerVisible(layer, data) && isRuntimeCollectionLayerActive(layer, data);
+      return [layer.id, state] as const;
+    }),
+  );
+  const context = { timestampMs: ((frame + (hold?.frames ?? 0)) / descriptor.frameRate) * 1000 };
+  applyCompositionFrameLayout(descriptor, states, data, elements ?? new Map(), context);
+  return states;
 }
 
 /** Apply the shared property/loop sample before requesting the exact shader/Lottie timestamp. */
@@ -271,11 +363,18 @@ export function renderCaptureElementFrame(
   element: Element,
   state: ReturnType<typeof sampleCompiledLayerVisualState>,
   timestampMs: number,
+  sequenceTiming?: { imageSequenceFrameRate: number; imageSequenceElapsedMs: number },
 ): void {
   setLottieDeterministicRendering(host, true);
   if (state.patternFrame !== undefined) renderPatternAtElapsed(host, state.patternFrame);
   applyAnimatedPaint(host, state.paintTracks, state.paintFrame);
-  renderAnimatedElementAtTime(host, element, timestampMs);
+  renderAnimatedElementAtTime(host, element, timestampMs, {
+    ...sequenceTiming,
+    imageSequenceSourceFrame: state.paintTracks.sourceFrame?.[0]?.value,
+  });
+  // Capture must use the same complete presentation sample as exported lifecycle playback.
+  // Paint-only ticking does not apply native scale/wipe channels to ordinary solid objects.
+  applyCompiledLayerVisualState(host, state, timestampMs);
 }
 
 function fitPrefixIndex(
@@ -328,6 +427,83 @@ function renderedTextMetrics(content: HTMLElement): {
   };
 }
 
+let fontDeclarations = 0;
+
+/**
+ * The fonts a picture of a capture tree embeds: the faces its text is set in. They do not change
+ * between frames of one mounted composition.
+ */
+async function captureFontCss(
+  root: HTMLElement,
+  fontAssets: readonly Asset[],
+  signal?: AbortSignal,
+  source?: 'computed',
+): Promise<string> {
+  // A project's faces are registered by script, so they are declared while this reads them.
+  const withdraw = declareFontFaces(
+    root.ownerDocument,
+    `capture-${(fontDeclarations += 1)}`,
+    projectFontFaceCss(fontAssets),
+  );
+  try {
+    return await awaitExportOperation(
+      source === 'computed'
+        ? usedFontFaceCss(root, true, 'computed')
+        : usedFontFaceCss(root, false),
+      signal,
+    );
+  } finally {
+    withdraw();
+  }
+}
+
+const LAYER_MASK_CONTENT = '[data-ograf-layer-mask-id]';
+
+/** A capture layer that is hidden or fully see-through paints nothing in this frame. */
+function captureLayerPaints(node: HTMLElement): boolean {
+  if (node.dataset?.agentCaptureLayer !== 'true') return true;
+  return node.style.display !== 'none' && node.style.opacity !== '0';
+}
+
+/** What draws a capture tree, which the runtime built, from its own markup. */
+function captureTreeDrawer(
+  root: HTMLElement,
+  originalWidth: number,
+  originalHeight: number,
+  output: { width: number; height: number },
+  style: Partial<CSSStyleDeclaration> | undefined,
+  fontEmbedCSS: string,
+  /** Leave out layers that paint nothing. */
+  skipUnseenLayers = false,
+): (signal?: AbortSignal) => Promise<HTMLCanvasElement> {
+  const draw = selfStyledCapture(root, {
+    width: originalWidth,
+    height: originalHeight,
+    canvasWidth: output.width,
+    canvasHeight: output.height,
+    style: style ?? {},
+    fontEmbedCSS,
+    // A masked layer may draw from a source layer that is itself hidden, so those keep every layer.
+    ...(skipUnseenLayers && !root.querySelector(LAYER_MASK_CONTENT)
+      ? { filter: captureLayerPaints }
+      : {}),
+  });
+  return async (signal) => {
+    const obstacle = selfStyledCaptureObstacle(root);
+    if (obstacle) throw new Error(`The composition cannot be pictured: it holds ${obstacle}.`);
+    return draw(signal);
+  };
+}
+
+/** PNG data of a canvas, without the `data:` prefix. */
+function pngData(canvas: HTMLCanvasElement): string {
+  const encoded = canvas.toDataURL('image/png');
+  const separator = encoded.indexOf(',');
+  if (separator < 0) throw new Error('Browser PNG encoder returned invalid data.');
+  return encoded.slice(separator + 1);
+}
+
+/** A picture of a capture tree, no larger than `maxDimension` on its longer side. */
 export async function rasterize(
   root: HTMLElement,
   originalWidth: number,
@@ -335,37 +511,53 @@ export async function rasterize(
   maxDimension: number,
   style?: Partial<CSSStyleDeclaration>,
   fontAssets: readonly Asset[] = [],
+  signal?: AbortSignal,
 ) {
+  signal?.throwIfAborted();
   const output = captureDimensions(originalWidth, originalHeight, maxDimension);
-  const render = root.querySelector(
-    '[data-ograf-layer-mask-id], [data-ograf-pattern], [data-ograf-effect-filter]',
-  )
-    ? captureMaskedCanvas
-    : toCanvas;
-  const fontEmbedCSS = [await getFontEmbedCSS(root), projectFontFaceCss(fontAssets)]
-    .filter(Boolean)
-    .join('\n');
-  const canvas = await render(root, {
-    width: originalWidth,
-    height: originalHeight,
-    canvasWidth: output.width,
-    canvasHeight: output.height,
-    pixelRatio: 1,
-    cacheBust: true,
-    skipAutoScale: true,
-    fontEmbedCSS,
-    ...(style ? { style } : {}),
-  });
-  const encoded = canvas.toDataURL('image/png');
-  const separator = encoded.indexOf(',');
-  if (separator < 0) throw new Error('Browser PNG encoder returned invalid data.');
-  return { ...output, data: encoded.slice(separator + 1) };
+  const canvas = await captureTreeDrawer(
+    root,
+    originalWidth,
+    originalHeight,
+    output,
+    style,
+    await captureFontCss(root, fontAssets, signal),
+  )(signal);
+  signal?.throwIfAborted();
+  return { ...output, data: pngData(canvas) };
 }
 
-function sequenceFrame(element: Element, frame: number, frameRate: number): number {
-  if (element.type !== 'image-sequence' || element.frames.length === 0) return 0;
-  const raw = Math.max(0, Math.floor((frame / frameRate) * Math.max(1, element.fps)));
-  return element.loop ? raw % element.frames.length : Math.min(raw, element.frames.length - 1);
+/**
+ * A picture of Studio's own window. Its look comes from the application's stylesheets, not from
+ * its markup, so its viewport adapter retains computed styles rather than the composition drawer.
+ */
+async function rasterizeViewport(
+  root: HTMLElement,
+  originalWidth: number,
+  originalHeight: number,
+  maxDimension: number,
+  fontAssets: readonly Asset[],
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  const output = captureDimensions(originalWidth, originalHeight, maxDimension);
+  const fontEmbedCSS = await captureFontCss(root, fontAssets, signal, 'computed');
+  const canvas = await awaitExportOperation(
+    captureViewportCanvas(
+      root,
+      {
+        width: originalWidth,
+        height: originalHeight,
+        canvasWidth: output.width,
+        canvasHeight: output.height,
+        fontEmbedCSS,
+      },
+      signal,
+    ),
+    signal,
+  );
+  signal?.throwIfAborted();
+  return { ...output, data: pngData(canvas) };
 }
 
 function buildCompositionDom(
@@ -378,14 +570,16 @@ function buildCompositionDom(
     ...Object.fromEntries(composition.dataFields.map((field) => [field.key, field.defaultValue])),
     ...dataOverrides,
   };
+  const descriptor = expandRuntimeCollections(compileDescriptor(composition));
   const root = document.createElement('div');
+  const output = getCompositionOutputRect(composition);
   Object.assign(root.style, {
     position: 'fixed',
     left: '0',
     top: '0',
     zIndex: '-2147483647',
-    width: `${composition.width}px`,
-    height: `${composition.height}px`,
+    width: `${output.width}px`,
+    height: `${output.height}px`,
     overflow: 'hidden',
     pointerEvents: 'none',
     ...matteStyle(matte),
@@ -394,21 +588,21 @@ function buildCompositionDom(
   const compositionRoot = document.createElement('div');
   Object.assign(compositionRoot.style, {
     position: 'absolute',
-    inset: '0',
+    left: `${-output.x}px`,
+    top: `${-output.y}px`,
+    width: `${composition.width}px`,
+    height: `${composition.height}px`,
     overflow: 'hidden',
-    backgroundColor: composition.backgroundColor,
+    backgroundColor: descriptor.backgroundColor,
     isolation: 'isolate',
   });
   root.appendChild(compositionRoot);
+  setCompositionBackdropRoot(compositionRoot, compositionHasBackdropBlur(composition.layers));
 
-  const descriptor = expandRuntimeCollections(compileDescriptor(composition));
   const rendered = new Map<string, HTMLElement>();
-  const states = new Map<string, ReturnType<typeof sampleCompiledLayerVisualState>>();
+  const resolvedElements = new Map<string, Element>();
   try {
     for (const layer of descriptor.layers) {
-      if (!layer.isVisible || !isRuntimeCollectionLayerActive(layer, data)) {
-        continue;
-      }
       const state = sampleCompiledLayerVisualState(
         layer,
         frame,
@@ -418,6 +612,7 @@ function buildCompositionDom(
       const transform = state.transform;
       const layerRoot = document.createElement('div');
       layerRoot.dataset.agentCaptureLayer = 'true';
+      layerRoot.dataset.agentCaptureLayerId = layer.id;
       Object.assign(layerRoot.style, {
         position: 'absolute',
         left: '0',
@@ -430,24 +625,59 @@ function buildCompositionDom(
         transform: `translate(${transform.x}px, ${transform.y}px) rotate(${transform.rotation}deg)`,
         transformOrigin: `${transform.transformOriginX * 100}% ${transform.transformOriginY * 100}%`,
       });
-      const element = resolveCaptureElement(layer, data, composition);
+      const element = resolveCaptureElement(layer, data, composition, descriptor.imageNameSources);
       compositionRoot.appendChild(layerRoot);
       renderElementContent(
         layerRoot,
         element,
-        sequenceFrame(element, frame, composition.frameRate),
+        element.type === 'image-sequence'
+          ? imageSequenceFrameIndex(
+              element,
+              (frame / composition.frameRate) * 1000,
+              composition.frameRate,
+              state.paintTracks.sourceFrame?.[0]?.value,
+            )
+          : 0,
         {
+          frameRate: composition.frameRate,
+          rendererPlugins: descriptor.rendererPlugins,
+          chartMarkAnimations: layer.chartMarkAnimations,
           shaderBackingSize: shaderBackingSizeForLayer(layer),
           shaderStrokePadding: shaderStrokePaddingForLayer(layer),
         },
       );
-      renderCaptureElementFrame(layerRoot, element, state, (frame / composition.frameRate) * 1000);
-      applyLayerEffectsFilter(layerRoot, state.effects, (frame / composition.frameRate) * 1000);
       rendered.set(layer.id, layerRoot);
-      states.set(layer.id, state);
+      resolvedElements.set(layer.id, element);
     }
-    applyCompiledClipPaths(descriptor, rendered, states);
-    applyCompiledMasks(descriptor, rendered, states, data);
+    // The mounted tree can be sampled again at another frame: an export renders a whole timeline.
+    const renderFrame = (at = frame, hold?: CaptureHold) => {
+      const states = resolveCaptureFrameLayout(descriptor, at, data, rendered, hold);
+      const timestampMs = ((at + (hold?.frames ?? 0)) / descriptor.frameRate) * 1000;
+      for (const layer of descriptor.layers) {
+        const host = rendered.get(layer.id),
+          state = states.get(layer.id);
+        const element = resolvedElements.get(layer.id);
+        if (!host || !state || !element) continue;
+        const start = element.type === 'image-sequence' ? (element.startFrame ?? 0) : 0;
+        const heldSequenceFrames = at >= start ? (hold?.since(start) ?? 0) : 0;
+        renderCaptureElementFrame(
+          host,
+          element,
+          state,
+          timestampMs,
+          element.type === 'image-sequence'
+            ? {
+                imageSequenceFrameRate: descriptor.frameRate,
+                imageSequenceElapsedMs: ((at + heldSequenceFrames) / descriptor.frameRate) * 1000,
+              }
+            : undefined,
+        );
+      }
+      applyCompiledClipPaths(descriptor, rendered, states);
+      applyCompiledMasks(descriptor, rendered, states, data);
+    };
+    captureFrameRenders.set(root, renderFrame);
+    renderFrame();
     return root;
   } catch (error) {
     // Shader compilation/drawing can fail before the detached capture tree is returned.
@@ -459,8 +689,12 @@ function buildCompositionDom(
   }
 }
 
-async function captureComposition(request: AgentCaptureRequest): Promise<AgentCaptureResult> {
-  const composition = compositionFor(request.project, request.compositionId);
+async function captureComposition(
+  request: AgentCaptureRequest,
+  composition: Composition,
+  signal?: AbortSignal,
+): Promise<AgentCaptureResult> {
+  signal?.throwIfAborted();
   const totalFrames = getTotalFrames(composition);
   if (request.frame > totalFrames) {
     throw new Error(
@@ -468,55 +702,33 @@ async function captureComposition(request: AgentCaptureRequest): Promise<AgentCa
     );
   }
 
-  let wrapper = buildCompositionDom(
+  const wrapper = buildCompositionDom(
     composition,
     request.frame,
     request.matte,
     request.dataOverrides,
   );
   document.body.appendChild(wrapper);
+  const output = getCompositionOutputRect(composition);
 
   try {
-    await settleCaptureContent(wrapper);
-    let raster = await rasterize(
+    await settleCaptureContent(wrapper, signal);
+    const raster = await rasterize(
       wrapper,
-      composition.width,
-      composition.height,
+      output.width,
+      output.height,
       request.maxDimension,
       { zIndex: 'auto' },
       composition.assets,
+      signal,
     );
-    // html-to-image can populate its internal transparent foreignObject/style caches during the
-    // first snapshot after an expanded collection's item count changes. Rebuild the immutable DOM
-    // once after that warm-up so the returned PNG never contains a partially flattened first pass.
-    if (composition.runtimeCollections.length > 0 && request.matte === 'transparent') {
-      for (const layer of wrapper.querySelectorAll<HTMLElement>('[data-agent-capture-layer]')) {
-        disposeElementContent(layer);
-      }
-      wrapper.remove();
-      wrapper = buildCompositionDom(
-        composition,
-        request.frame,
-        request.matte,
-        request.dataOverrides,
-      );
-      document.body.appendChild(wrapper);
-      await settleCaptureContent(wrapper);
-      raster = await rasterize(
-        wrapper,
-        composition.width,
-        composition.height,
-        request.maxDimension,
-        { zIndex: 'auto' },
-        composition.assets,
-      );
-    }
+    signal?.throwIfAborted();
     return {
       mimeType: 'image/png',
       ...raster,
-      originalWidth: composition.width,
-      originalHeight: composition.height,
-      resolvedFonts: await resolvedFonts(composition),
+      originalWidth: output.width,
+      originalHeight: output.height,
+      resolvedFonts: await awaitExportOperation(resolvedFonts(composition), signal),
       runtimeCollections: composition.runtimeCollections.map((collection) => {
         const field = composition.dataFields.find(
           (candidate) => candidate.id === collection.fieldId,
@@ -541,27 +753,31 @@ async function captureComposition(request: AgentCaptureRequest): Promise<AgentCa
   }
 }
 
-async function captureViewport(request: AgentCaptureRequest): Promise<AgentCaptureResult> {
+async function captureViewport(
+  request: AgentCaptureRequest,
+  signal?: AbortSignal,
+): Promise<AgentCaptureResult> {
   const root = document.getElementById('root');
   if (!root) throw new Error('Editor root element is unavailable.');
   const originalWidth = window.innerWidth;
   const originalHeight = window.innerHeight;
-  await settleCaptureContent(root);
+  await settleCaptureContent(root, signal);
   const composition = compositionFor(request.project, request.compositionId);
-  const raster = await rasterize(
+  const raster = await rasterizeViewport(
     root,
     originalWidth,
     originalHeight,
     request.maxDimension,
-    undefined,
     composition.assets,
+    signal,
   );
+  signal?.throwIfAborted();
   return {
     mimeType: 'image/png',
     ...raster,
     originalWidth,
     originalHeight,
-    resolvedFonts: await resolvedFonts(compositionFor(request.project, request.compositionId)),
+    resolvedFonts: await awaitExportOperation(resolvedFonts(composition), signal),
   };
 }
 
@@ -660,6 +876,20 @@ export async function renderAgentStripPng(request: AgentStripRequest): Promise<A
   };
 }
 
+/** Text diagnostics accept authored IDs, including collection prototypes and editor-only guides. */
+export function compileTextMeasurement(composition: Composition, sourceLayerId: string) {
+  const descriptor = expandRuntimeCollections(
+    compileDescriptor(composition, { includeGuides: true }),
+  );
+  const layer =
+    descriptor.layers.find((candidate) => candidate.id === sourceLayerId) ??
+    descriptor.layers.find(
+      (candidate) => candidate.collectionItem?.prototypeLayerId === sourceLayerId,
+    );
+  if (!layer) throw new Error(`Text layer could not be compiled for measurement: ${sourceLayerId}`);
+  return { descriptor, layer };
+}
+
 /** Measures text with the real browser font and runtime text renderer without touching project state. */
 async function measureTextWithRegisteredFonts(
   request: AgentMeasureTextRequest,
@@ -670,7 +900,6 @@ async function measureTextWithRegisteredFonts(
   if (layer.element.type !== 'text')
     throw new Error(`Layer ${request.layerId} is not a text layer.`);
   const frame = Math.max(0, Math.min(getTotalFrames(composition), Math.round(request.frame)));
-  const transform = getLayerTransformAtFrame(layer, frame);
   const contentBinding = layer.bindings.find((binding) => binding.targetProperty === 'content');
   const boundField = contentBinding
     ? composition.dataFields.find((field) => field.id === contentBinding.fieldId)
@@ -686,6 +915,34 @@ async function measureTextWithRegisteredFonts(
     content: text,
     strokeWidth: getLayerPropertyValueAtFrame(layer, 'strokeWidth', frame),
   };
+  const measuredComposition = {
+    ...composition,
+    layers: composition.layers.map((candidate) =>
+      candidate.id === layer.id
+        ? {
+            ...candidate,
+            element,
+            bindings: candidate.bindings.filter((binding) => binding.targetProperty !== 'content'),
+          }
+        : candidate,
+    ),
+  };
+  const { descriptor, layer: compiled } = compileTextMeasurement(measuredComposition, layer.id);
+  const data = Object.fromEntries(
+    composition.dataFields.map((field) => [field.key, field.defaultValue]),
+  );
+  const transform = sampleCompiledLayerVisualState(
+    compiled,
+    frame,
+    compiledLoopElapsedFrames(descriptor, compiled, frame),
+    data,
+  ).transform;
+  const renderedElement = resolveCaptureElement(
+    compiled,
+    data,
+    measuredComposition,
+    descriptor.imageNameSources,
+  );
   const host = document.createElement('div');
   Object.assign(host.style, {
     position: 'fixed',
@@ -696,27 +953,54 @@ async function measureTextWithRegisteredFonts(
     boxSizing: 'border-box',
     pointerEvents: 'none',
   });
-  renderElementContent(host, element);
+  renderElementContent(host, renderedElement);
   document.body.appendChild(host);
   try {
     await waitForElementContentReady(host);
+    await waitForRenderableDom(host);
+    const states = resolveCaptureFrameLayout(
+      descriptor,
+      frame,
+      data,
+      new Map([[compiled.id, host]]),
+    );
+    const resolvedState = states.get(compiled.id)!;
+    renderCaptureElementFrame(
+      host,
+      renderedElement,
+      resolvedState,
+      (frame / descriptor.frameRate) * 1000,
+    );
+    await waitForElementContentReady(host);
+    // Data/layout can resize the box; let native text fitting settle at its final dimensions.
     await waitForRenderableDom(host);
     const nativeHost = host.querySelector<HTMLElement>('[data-ograf-shader-base]') ?? host;
     const content = nativeHost.firstElementChild as HTMLElement | null;
     if (!content) throw new Error('Browser text renderer produced no measurable content.');
     const layout = renderedTextMetrics(content);
     const strokeExpansion = Math.max(0, element.strokeWidth);
-    const overflowsParent =
-      element.autoFit === 'squeeze'
-        ? false
-        : layout.width + strokeExpansion > host.clientWidth + 0.5 ||
-          layout.height + strokeExpansion > host.clientHeight + 0.5;
-    const appliedFontSize = Number(content.dataset.ografAppliedFontSize ?? element.fontSize);
-    const appliedFitRatio = Number(content.dataset.ografFitRatio ?? 1);
+    const measuredFit = content.dataset.ografFitOverflow;
+    const layoutOverflow =
+      measuredFit !== undefined
+        ? measuredFit === 'true'
+        : element.autoFit !== 'squeeze' &&
+          (layout.width + strokeExpansion > host.clientWidth + 0.5 ||
+            layout.height + strokeExpansion > host.clientHeight + 0.5);
+    const appliedFontSize =
+      resolvedState.textFit?.fontSize ??
+      Number(content.dataset.ografAppliedFontSize ?? element.fontSize);
+    const appliedFitRatio =
+      Number(content.dataset.ografFitScaleX ?? content.dataset.ografFitRatio ?? 1) *
+      (resolvedState.textFit?.scaleX ?? 1);
     const appliedShrinkRatio =
-      element.autoFit === 'shrink-to-fit' ? Number(content.dataset.ografShrinkRatio ?? 1) : 1;
+      Number(
+        content.dataset.ografFitScaleY ??
+          (element.autoFit === 'shrink-to-fit' ? (content.dataset.ografShrinkRatio ?? 1) : 1),
+      ) * (resolvedState.textFit?.scaleY ?? 1);
     const degenerate =
-      element.autoFit === 'fit-to-width' || element.autoFit === 'squeeze'
+      measuredFit !== undefined ||
+      element.autoFit === 'fit-to-width' ||
+      element.autoFit === 'squeeze'
         ? content.dataset.ografFitDegenerate === 'true'
         : content.dataset.ografShrinkDegenerate === 'true';
     const clippingParent = layer.parentId
@@ -725,9 +1009,60 @@ async function measureTextWithRegisteredFonts(
         )
       : undefined;
     const clippedByParent = clippingParent
-      ? isTransformClippedBy(transform, getLayerTransformAtFrame(clippingParent, frame))
+      ? isTransformClippedBy(
+          resolvedState.transform,
+          states.get(compiled.clipParentId ?? clippingParent.id)?.transform ??
+            getLayerTransformAtFrame(clippingParent, frame),
+        )
       : false;
+    const hosts = new Map([[compiled.id, host]]);
+    applyCompiledClipPaths(descriptor, hosts, states);
+    if (compiled.mask) {
+      // Only the text is mounted here. Resolve bound and embedded mask artwork just as a
+      // mounted source would before the runtime reads it, including nested masks.
+      const seen = new Set<string>();
+      let sourceId: string | undefined = compiled.mask.sourceLayerId;
+      while (sourceId && !seen.has(sourceId)) {
+        seen.add(sourceId);
+        const source = descriptor.layers.find((candidate) => candidate.id === sourceId);
+        if (!source) throw new Error('Text mask source is missing.');
+        source.element = resolveCaptureElement(
+          source,
+          data,
+          measuredComposition,
+          descriptor.imageNameSources,
+        );
+        sourceId = source.mask?.sourceLayerId;
+      }
+      applyCompiledMasks(descriptor, hosts, states, data);
+    }
+    const holds = new Set(
+      composition.keyframes.filter((key) => key.role === 'step').map((key) => key.id),
+    );
+    const atHold = computeKeyframeFrames(composition).some(
+      (key) => holds.has(key.keyframeId) && key.frame === frame,
+    );
+    const paint = await measureTextPaint(
+      host,
+      content,
+      parseFloat(host.style.left),
+      Math.ceil(appliedFontSize * 0.6 + strokeExpansion),
+      await captureFontCss(host, composition.assets),
+      !!layer.crop,
+      compiled.clipParentId ?? undefined,
+      compiled.mask?.sourceLayerId,
+    );
+    const overflowsParent =
+      paint.measurementStatus === 'measured'
+        ? !!paint.clippingOwners?.includes('own-box')
+        : layoutOverflow;
     return {
+      ...paint,
+      transitionClipping:
+        !!paint.inkClipped &&
+        !atHold &&
+        !!paint.clippingOwners?.every((owner) => owner === 'mask' || owner === 'reveal'),
+      layoutOverflow,
       layerId: layer.id,
       layerName: layer.name,
       frame,
@@ -738,7 +1073,11 @@ async function measureTextWithRegisteredFonts(
       boxHeight: host.clientHeight,
       lines: layout.lines,
       overflowsParent,
-      clippedBy: overflowsParent ? 'own-box' : clippedByParent ? 'parent' : null,
+      clippedBy: overflowsParent
+        ? 'own-box'
+        : (paint.clippingOwners?.includes('parent') ?? clippedByParent)
+          ? 'parent'
+          : null,
       appliedFontSize,
       appliedFitRatio,
       appliedShrinkRatio,
@@ -767,14 +1106,218 @@ export async function measureAgentText(
   );
 }
 
-/** Rasterizes the real browser renderer without changing editor state or the authoring revision. */
-export async function captureAgentPng(request: AgentCaptureRequest): Promise<AgentCaptureResult> {
+/** Preflight the same renderer snapshots the detached capture will mount. */
+async function acquireCaptureResources(
+  authored: Composition,
+  signal?: AbortSignal,
+  rendererSnapshot?: readonly InstalledRendererPlugin[],
+) {
+  if (!rendererSnapshot && authored.rendererPlugins?.length) {
+    await awaitExportOperation(useRendererPluginSettingsStore.getState().initialize(), signal);
+    signal?.throwIfAborted();
+  }
+  const composition = resolveStudioRendererComposition(
+    authored,
+    rendererSnapshot ?? useRendererPluginSettingsStore.getState().installed,
+  );
+  assertStudioRendererPluginsAllowed(compileDescriptor(composition).rendererPlugins ?? []);
+  const lease = acquireProjectFonts(document, composition.assets);
   try {
-    const composition = compositionFor(request.project, request.compositionId);
-    return await withProjectFonts(document, composition.assets, () =>
-      request.target === 'viewport' ? captureViewport(request) : captureComposition(request),
+    await awaitExportOperation(lease.ready, signal);
+    signal?.throwIfAborted();
+  } catch (error) {
+    lease.dispose();
+    throw error;
+  }
+  return { composition, lease };
+}
+
+/** A composition mounted once and sampled frame by frame. */
+export interface MountedCompositionFrames {
+  width: number;
+  height: number;
+  /** How many frames render at once. More may be asked for; they wait for their turn. */
+  copies: number;
+  /**
+   * The picture at a composition frame. Pictures are handed out in the order they were asked
+   * for, whichever is ready first. The caller closes it.
+   */
+  pictureAt(frame: number, hold?: CaptureHold): Promise<ImageBitmap>;
+  dispose(): void;
+}
+
+/** One mounted tree of the composition, and whether the page hands over its picture of it. */
+interface MountedFrameCopy extends FrameCopy<[frame: number, hold?: CaptureHold]> {
+  paints: boolean;
+  dispose(): void;
+}
+
+/**
+ * A browser keeps about sixteen WebGL contexts for a page and drops the oldest beyond that. Each
+ * shader of each copy holds one, so the copies together stay well inside the limit.
+ */
+const SHADER_CONTEXT_BUDGET = 12;
+
+/**
+ * Mounts a composition for an export that renders its whole timeline. Building the tree, loading
+ * its images and embedding its fonts happen once; each frame only re-samples and takes a picture.
+ *
+ * Where the browser can draw a canvas's children, the picture is the one the page itself paints,
+ * one per screen refresh for each mounted tree, so up to `copies` trees are mounted and render
+ * different frames in the same refresh. Elsewhere, and from the moment the page is hidden, a
+ * frame is drawn from a copy of the tree, one at a time, from the tree's own markup.
+ */
+export async function mountCompositionFrames(
+  authored: Composition,
+  matte: string,
+  signal?: AbortSignal,
+  rasterSize?: { width: number; height: number },
+  copies = 1,
+): Promise<MountedCompositionFrames> {
+  signal?.throwIfAborted();
+  const { composition, lease } = await acquireCaptureResources(authored, signal);
+  const layout = getCompositionOutputRect(composition);
+  const output = rasterSize ?? layout;
+  // The fonts are the same for every copy of the tree.
+  let fontCss: Promise<string> | undefined;
+
+  const mountCopy = async (): Promise<MountedFrameCopy> => {
+    let wrapper: HTMLDivElement | undefined;
+    const live = createLiveElementCapture(layout, output);
+    const unmount = () => {
+      for (const layer of wrapper?.querySelectorAll<HTMLElement>('[data-agent-capture-layer]') ??
+        [])
+        disposeElementContent(layer);
+      wrapper?.remove();
+      wrapper = undefined;
+    };
+    const mount = async () => {
+      wrapper = buildCompositionDom(composition, 0, matte);
+      // The tree is mounted where it will be drawn from the start: moving it later would restart
+      // what it is playing.
+      if (live) live.adopt(wrapper);
+      else document.body.appendChild(wrapper);
+      await settleCaptureContent(wrapper, signal);
+      return wrapper;
+    };
+    const dispose = () => {
+      unmount();
+      live?.dispose();
+    };
+    try {
+      const root = await mount();
+      const fontEmbedCSS = await (fontCss ??= captureFontCss(root, composition.assets, signal));
+      const draw = captureTreeDrawer(
+        root,
+        layout.width,
+        layout.height,
+        output,
+        { zIndex: 'auto' },
+        fontEmbedCSS,
+        true,
+      );
+      return {
+        paints: live !== null,
+        async painted(frame, hold) {
+          if (!live) return null;
+          captureFrameRenders.get(root)?.(frame, hold);
+          await awaitExportOperation(waitForElementContentReady(root, 'submitted'), signal);
+          // The GPU's word that the frame is done takes about as long as the page's next paint,
+          // and that paint does not need it, so the two are waited for together.
+          const completed = awaitExportOperation(waitForElementContentReady(root), signal);
+          completed.catch(() => undefined);
+          const picture = await live.pictureOf(root, signal);
+          try {
+            await completed;
+          } catch (error) {
+            picture?.close();
+            throw error;
+          }
+          return picture;
+        },
+        async copied(frame, hold) {
+          captureFrameRenders.get(root)?.(frame, hold);
+          await awaitExportOperation(waitForElementContentReady(root), signal);
+          const canvas = await draw(signal);
+          try {
+            return await awaitExportOperation(createImageBitmap(canvas), signal);
+          } finally {
+            canvas.width = 0;
+            canvas.height = 0;
+          }
+        },
+        dispose,
+      };
+    } catch (error) {
+      dispose();
+      throw error;
+    }
+  };
+
+  const mounted: MountedFrameCopy[] = [];
+  const dispose = () => {
+    for (const copy of mounted.splice(0)) copy.dispose();
+    lease.dispose();
+  };
+  try {
+    const contextsBefore = shaderContextCounts().live;
+    const first = await mountCopy();
+    mounted.push(first);
+    if (first.paints && copies > 1) {
+      const contexts = shaderContextCounts().live;
+      const each = contexts - contextsBefore;
+      const room = each > 0 ? Math.floor((SHADER_CONTEXT_BUDGET - contexts) / each) : copies;
+      const more = await Promise.allSettled(
+        Array.from({ length: Math.max(0, Math.min(copies - 1, room)) }, mountCopy),
+      );
+      for (const copy of more) if (copy.status === 'fulfilled') mounted.push(copy.value);
+      const failed = more.find((copy) => copy.status === 'rejected');
+      if (failed) throw failed.reason;
+    }
+
+    const pictureOf = picturesFromCopies(mounted, first.paints);
+    return {
+      width: output.width,
+      height: output.height,
+      copies: mounted.length,
+      async pictureAt(frame, hold) {
+        signal?.throwIfAborted();
+        return pictureOf(frame, hold);
+      },
+      dispose,
+    };
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+}
+
+/** Rasterizes the real browser renderer without changing editor state or the authoring revision. */
+export async function captureAgentPng(
+  request: AgentCaptureRequest,
+  signal?: AbortSignal,
+  rendererSnapshot?: readonly InstalledRendererPlugin[],
+): Promise<AgentCaptureResult> {
+  try {
+    signal?.throwIfAborted();
+    const authored = compositionFor(request.project, request.compositionId);
+    const { composition, lease } = await acquireCaptureResources(
+      authored,
+      signal,
+      rendererSnapshot,
     );
+    try {
+      const capture = await (request.target === 'viewport'
+        ? captureViewport(request, signal)
+        : captureComposition(request, composition, signal));
+      if (!request.reference) return capture;
+      signal?.throwIfAborted();
+      return { ...capture, comparison: await compareWithReference(capture, request.reference) };
+    } finally {
+      lease.dispose();
+    }
   } catch (cause) {
+    signal?.throwIfAborted();
     if (cause instanceof Error) throw cause;
     if (
       cause &&

@@ -6,6 +6,19 @@
   "type": "module",
   "main": "src/index.ts",
   "types": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./dock-model": "./src/dockModel.ts",
+    "./workspace-model": "./src/workspaceModel.ts",
+    "./playout-image-file": {
+      "types": "./src/playoutImageFile.d.ts",
+      "default": "./src/playoutImageFile.js"
+    },
+    "./preview-fps": {
+      "types": "./src/previewFps.d.ts",
+      "default": "./src/previewFps.js"
+    }
+  },
   "scripts": {
     "typecheck": "tsc --noEmit"
   },
@@ -14,8 +27,8 @@
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
-    "@types/react": "^19.2.17",
-    "@types/react-dom": "^19.2.3",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
     "typescript": "~6.0.2"
   }
 }

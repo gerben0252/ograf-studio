@@ -1,4 +1,10 @@
-import { createId, migrateProject, type Project } from '@ograf-editor/scene-model';
+import {
+  appendAuthoringPrompt,
+  createId,
+  migrateProject,
+  type AuthoringPrompt,
+  type Project,
+} from '@ograf-editor/scene-model';
 import { validateProject } from '@ograf-editor/validation';
 import { applyAuthoringOperations } from './operations';
 import type {
@@ -48,6 +54,18 @@ function changedLayerIds(previous: Project, next: Project): string[] {
   );
 }
 
+function retainPrompts(project: Project, current: Project): Project {
+  if (project.id !== current.id || !current.authoringPrompts?.length) return project;
+  const prompts = new Map(current.authoringPrompts.map((prompt) => [prompt.id, prompt]));
+  for (const prompt of project.authoringPrompts ?? []) {
+    const existing = prompts.get(prompt.id);
+    if (existing && existing.text !== prompt.text)
+      throw new Error('That authoring prompt ID is already used.');
+    if (!existing) prompts.set(prompt.id, prompt);
+  }
+  return { ...project, authoringPrompts: [...prompts.values()] };
+}
+
 export class AuthoringSession {
   readonly id: string;
   #project: Project;
@@ -56,6 +74,13 @@ export class AuthoringSession {
   #redo: HistoryEntry[] = [];
   #listeners = new Set<(change: AuthoringSessionChange) => void>();
   #changes: AuthoringChangeRecord[] = [];
+  #mutationValidator:
+    | ((
+        previous: Project,
+        candidate: Project,
+        context?: { documentContext?: 'standalone' },
+      ) => void)
+    | null = null;
 
   constructor(project: Project, id = createId('session')) {
     this.id = id;
@@ -64,6 +89,19 @@ export class AuthoringSession {
 
   get revision(): number {
     return this.#revision;
+  }
+
+  /** Host-owned document context, evaluated before any mutation or history publication. */
+  setMutationValidator(
+    validator:
+      | ((
+          previous: Project,
+          candidate: Project,
+          context?: { documentContext?: 'standalone' },
+        ) => void)
+      | null,
+  ): void {
+    this.#mutationValidator = validator;
   }
 
   snapshot(): AuthoringSessionSnapshot {
@@ -112,10 +150,32 @@ export class AuthoringSession {
     return this.snapshot();
   }
 
+  /** Record a Studio chat submission without creating a graphic edit to undo. */
+  recordAuthoringPrompt(projectId: string, prompt: AuthoringPrompt): number {
+    if (this.#project.id !== projectId)
+      throw new Error(
+        'The active template changed. Send the prompt again from the intended template.',
+      );
+    const next = { ...this.#project };
+    if (!appendAuthoringPrompt(next, prompt)) return this.#revision;
+    this.#project = next;
+    this.#revision++;
+    this.#emit({
+      sessionId: this.id,
+      revision: this.#revision,
+      source: 'editor',
+      reason: 'Recorded an authoring prompt',
+      project: clone(next),
+    });
+    return this.#revision;
+  }
+
   replaceExternal(project: Project, reason = 'Editor project update'): AuthoringSessionSnapshot {
-    const next = migrateProject(clone(project));
-    if (JSON.stringify(next) === JSON.stringify(this.#project)) return this.snapshot();
+    const next = retainPrompts(migrateProject(clone(project)), this.#project);
+    const current = migrateProject(clone(this.#project));
+    if (JSON.stringify(next) === JSON.stringify(current)) return this.snapshot();
     const affectedLayerIds = changedLayerIds(this.#project, next);
+    this.#mutationValidator?.(this.#project, next);
     // The browser owns undo history for direct UI edits. Mirroring every drag/keystroke into this
     // history would make an agent undo disagree with the editor's undo stack.
     this.#undo = [];
@@ -151,12 +211,14 @@ export class AuthoringSession {
     project: Project,
     expectedRevision: number,
     reason = 'Reset project',
+    options: { documentContext?: 'standalone' } = {},
   ): AuthoringMutationResult {
     if (expectedRevision !== this.#revision) {
       throw new RevisionConflictError(expectedRevision, this.#revision);
     }
     const previousRevision = this.#revision;
     const next = migrateProject(clone(project));
+    this.#mutationValidator?.(this.#project, next, options);
     const summary: AuthoringChangeSummary = {
       operationCount: 1,
       operationTypes: ['reset_project'],
@@ -188,6 +250,7 @@ export class AuthoringSession {
       revision: this.#revision,
       source: 'agent',
       reason,
+      ...(options.documentContext ? { documentContext: options.documentContext } : {}),
       project: clone(this.#project),
       summary,
     });
@@ -210,6 +273,7 @@ export class AuthoringSession {
     const previousRevision = this.#revision;
     const { project, summary } = applyAuthoringOperations(this.#project, request.operations);
     const validation = validateProject(project);
+    this.#mutationValidator?.(this.#project, project);
     if (request.dryRun) {
       return {
         sessionId: this.id,
@@ -250,14 +314,17 @@ export class AuthoringSession {
     if (expectedRevision !== this.#revision) {
       throw new RevisionConflictError(expectedRevision, this.#revision);
     }
-    const previous = this.#undo.pop();
+    const previous = this.#undo.at(-1);
     if (!previous) throw new Error('Nothing to undo.');
+    const project = retainPrompts(previous.project, this.#project);
+    this.#mutationValidator?.(this.#project, project);
+    this.#undo.pop();
     this.#redo.push({
       token: previous.token,
       project: clone(this.#project),
       ...(previous.summary ? { summary: previous.summary } : {}),
     });
-    this.#project = previous.project;
+    this.#project = project;
     this.#revision++;
     this.#emit({
       sessionId: this.id,
@@ -273,14 +340,17 @@ export class AuthoringSession {
     if (expectedRevision !== this.#revision) {
       throw new RevisionConflictError(expectedRevision, this.#revision);
     }
-    const next = this.#redo.pop();
+    const next = this.#redo.at(-1);
     if (!next) throw new Error('Nothing to redo.');
+    const project = retainPrompts(next.project, this.#project);
+    this.#mutationValidator?.(this.#project, project);
+    this.#redo.pop();
     this.#undo.push({
       token: next.token,
       project: clone(this.#project),
       ...(next.summary ? { summary: next.summary } : {}),
     });
-    this.#project = next.project;
+    this.#project = project;
     this.#revision++;
     this.#emit({
       sessionId: this.id,

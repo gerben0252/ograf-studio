@@ -3,18 +3,27 @@ import { describe, expect, it } from 'vitest';
 import {
   createAsset,
   createComposition,
+  createCustomActionDefinition,
   createFieldDefinition,
   createKeyframe,
   createLayerKeyframe,
   createLayerPropertyKeyframe,
   createLayerOfKind,
+  createLayerVisualRule,
+  createMediaCue,
+  createAsset,
+  createProject,
+  createImageElement,
+  createTextElement,
+  createTickerElement,
   createTransition,
+  assetReference,
   materializeLowerThird,
   type Composition,
   type Layer,
 } from '@ograf-editor/scene-model';
 import { compileDescriptor } from './compileDescriptor';
-import { generateMainJs } from './buildExportArtifacts';
+import { buildExportArtifactsWithRuntime, generateMainJs } from './buildExportArtifacts';
 
 function compositionWith(layers: Layer[], overrides: Partial<Composition> = {}): Composition {
   const composition = createComposition({ layers, ...overrides });
@@ -36,6 +45,110 @@ const POSE = {
 };
 
 describe('compileDescriptor', () => {
+  it('includes author-chosen keys only for keyed layers in the exported descriptor', () => {
+    const keyed = createLayerOfKind('text');
+    keyed.exportKey = 'scoreline';
+    const unkeyed = createLayerOfKind('rectangle');
+    const descriptor = compileDescriptor(compositionWith([keyed, unkeyed]));
+    expect(descriptor.layers[0]).toMatchObject({ id: keyed.id, exportKey: 'scoreline' });
+    expect(descriptor.layers[1]).not.toHaveProperty('exportKey');
+    expect(generateMainJs(descriptor, 'class GraphicElement {}')).toContain(
+      '"exportKey":"scoreline"',
+    );
+  });
+
+  it('retains keyboard events, guards, delayed targets and data actions in standalone output', () => {
+    const layer = createLayerOfKind('rectangle');
+    const field = createFieldDefinition('integer', { key: 'count', defaultValue: 0 });
+    layer.visualRules = [
+      createLayerVisualRule({
+        trigger: 'key-down',
+        keyboard: { key: 'A', ctrl: true, alt: false, repeat: true },
+        delayFrames: 7,
+        conditions: [{ fieldId: field.id, sourcePath: [], operator: 'less-than', value: 5 }],
+        actions: [
+          { type: 'set-data', fieldId: field.id, mode: 'increase', value: 1 },
+          { type: 'toggle-visibility', targetLayerId: layer.id, transitionFrames: 8 },
+        ],
+      }),
+    ];
+    const descriptor = compileDescriptor(compositionWith([layer], { dataFields: [field] }));
+    expect(descriptor.layers[0]!.visualRules?.[0]).toMatchObject({
+      trigger: 'key-down',
+      keyboard: { key: 'a', ctrl: true, alt: false, repeat: true },
+      delayFrames: 7,
+      conditions: [{ dataKey: 'count', operator: 'less-than', value: 5 }],
+      actions: [
+        { type: 'set-data', dataKey: 'count', mode: 'increase', value: 1 },
+        { type: 'toggle-visibility', targetLayerId: layer.id, transitionFrames: 8 },
+      ],
+    });
+    expect(descriptor.layers[0]!.visualRules?.[0]?.keyboard).not.toBe(
+      layer.visualRules[0]!.keyboard,
+    );
+  });
+  it('publishes typewriter replay duration on its OGraf custom action', () => {
+    const text = createLayerOfKind('text');
+    if (text.element.type !== 'text') throw new Error('Expected text layer.');
+    text.element.textAnimation = {
+      ...text.element.textAnimation,
+      type: 'typewriter',
+      durationFrames: 18,
+      customActionId: 'retype',
+    };
+    const descriptor = compileDescriptor(
+      compositionWith([text], {
+        customActions: [createCustomActionDefinition({ actionId: 'retype', name: 'Retype' })],
+      }),
+    );
+    expect(descriptor.customActions).toEqual([
+      expect.objectContaining({ id: 'retype', durationFrames: 18 }),
+    ]);
+  });
+
+  it('carries a word reveal preset and its replay duration into playout', () => {
+    const text = createLayerOfKind('text');
+    if (text.element.type !== 'text') throw new Error('Expected text layer.');
+    text.element.textAnimation = {
+      ...text.element.textAnimation,
+      type: 'word-reveal',
+      durationFrames: 16,
+      customActionId: 'reveal',
+    };
+    const descriptor = compileDescriptor(
+      compositionWith([text], {
+        customActions: [createCustomActionDefinition({ actionId: 'reveal', name: 'Reveal' })],
+      }),
+    );
+    expect(descriptor.layers[0]?.element).toMatchObject({
+      type: 'text',
+      textAnimation: { type: 'word-reveal', durationFrames: 16 },
+    });
+    expect(descriptor.customActions).toContainEqual(
+      expect.objectContaining({ id: 'reveal', durationFrames: 16 }),
+    );
+  });
+
+  it('retains only active Auto layout parent relationships for runtime flow', () => {
+    const parent = createLayerOfKind('rectangle');
+    const child = createLayerOfKind('text');
+    child.parentId = parent.id;
+    parent.autoLayout = {
+      ...parent.autoLayout,
+      direction: 'horizontal',
+      gap: 18,
+      paddingLeft: 12,
+      hugWidth: true,
+    };
+    const descriptor = compileDescriptor(compositionWith([parent, child]));
+    expect(descriptor.layers[0]!.autoLayout).toMatchObject({
+      direction: 'horizontal',
+      gap: 18,
+      paddingLeft: 12,
+      hugWidth: true,
+    });
+    expect(descriptor.layers[1]!.layoutParentId).toBe(parent.id);
+  });
   it('preserves shader source and playback controls in the compiled and exported descriptor', () => {
     const shader = createLayerOfKind('shader');
     const paint = getElementShaderPaint(shader.element)!;
@@ -214,6 +327,64 @@ describe('compileDescriptor', () => {
     ]);
   });
 
+  it('resolves embedded images named by a binding value map for image layers, ticker items and ticker feeds', () => {
+    const reference = assetReference('station-logo');
+    const stored = 'data:image/png;base64,Yg==';
+    const inline = 'data:image/png;base64,YQ==';
+    const field = createFieldDefinition('text', { key: 'station', defaultValue: 'main' });
+    const feed = (src: string) =>
+      JSON.stringify([{ id: 'logo', width: 80, element: createImageElement({ src }) }]);
+
+    const image = createLayerOfKind('image');
+    image.bindings = [
+      {
+        fieldId: field.id,
+        targetProperty: 'src',
+        valueMap: { main: reference, guest: inline, none: '', missing: 'asset:removed' },
+      },
+    ];
+    const ticker = createLayerOfKind('ticker');
+    ticker.element = createTickerElement({
+      items: [
+        { id: 'logo', width: 80, element: createImageElement({ src: inline }) },
+        { id: 'label', width: 200, element: createTextElement({ content: 'News' }) },
+      ],
+    });
+    ticker.bindings = [
+      { fieldId: field.id, targetProperty: 'items.logo.src', valueMap: { main: reference } },
+      { fieldId: field.id, targetProperty: 'items', valueMap: { main: feed(reference) } },
+      { fieldId: field.id, targetProperty: 'items.label.content', valueMap: { main: reference } },
+    ];
+
+    const composition = compositionWith([image, ticker], {
+      dataFields: [field],
+      assets: [createAsset({ id: 'station-logo', mimeType: 'image/png', dataUri: stored })],
+    });
+    const descriptor = compileDescriptor(composition);
+    const valueMaps = (index: number) =>
+      descriptor.layers[index]!.bindings!.map((binding) => binding.valueMap);
+
+    // Playback loads these values as image addresses: a project reference must become its image.
+    expect(valueMaps(0)).toEqual([
+      { main: stored, guest: inline, none: '', missing: 'asset:removed' },
+    ]);
+    expect(valueMaps(1)).toEqual([
+      { main: stored },
+      { main: feed(stored) },
+      // Words stay words, even when they look like a reference.
+      { main: reference },
+    ]);
+    // A reference to an image that is gone stays as written: Preview keeps running without that
+    // image and the export refuses the package, naming the reference.
+    const project = createProject({
+      compositions: [composition],
+      mainCompositionId: composition.id,
+    });
+    expect(() =>
+      buildExportArtifactsWithRuntime(project, composition, 'class GraphicElement {}'),
+    ).toThrow('Cannot package unknown asset reference "asset:removed"');
+  });
+
   it('preserves portable text stroke fields and its independent width track', () => {
     const text = createLayerOfKind('text');
     if (text.element.type !== 'text') throw new Error('Expected text layer.');
@@ -330,6 +501,44 @@ describe('compileDescriptor', () => {
     );
     expect(descriptor.stepCount).toBe(0);
     expect(descriptor.stepKeyframeIds).toEqual([]);
+  });
+
+  it('compiles Media Cues and materializes the active video source onto its target layer', () => {
+    const target = createLayerOfKind('rectangle');
+    const composition = compositionWith([target]);
+    composition.assets.push(
+      createAsset({
+        id: 'clip',
+        kind: 'media',
+        mimeType: 'video/mp4',
+        dataUri: 'data:video/mp4;base64,AAAA',
+      }),
+    );
+    composition.mediaCues.push(
+      createMediaCue({
+        id: 'cue',
+        sources: [
+          { id: 'source', name: 'Clip', kind: 'clip', mediaType: 'video', src: 'asset:clip' },
+        ],
+        activeSourceId: 'source',
+        trimStartMs: 250,
+        visual: { targetLayerId: target.id, fit: 'contain', positionX: 0.25, positionY: 0.75 },
+      }),
+    );
+    const descriptor = compileDescriptor(composition);
+    expect(descriptor.mediaCues?.[0]?.sources[0]).toMatchObject({
+      src: 'data:video/mp4;base64,AAAA',
+    });
+    expect(descriptor.layers[0]!.element).toMatchObject({
+      fill: {
+        type: 'media',
+        source: { kind: 'clip', src: 'data:video/mp4;base64,AAAA' },
+        fit: 'contain',
+        positionX: 0.25,
+        positionY: 0.75,
+        offsetMs: 250,
+      },
+    });
   });
 
   it('rejects a descriptor without both lifecycle boundaries', () => {

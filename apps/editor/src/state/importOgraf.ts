@@ -7,11 +7,17 @@ import {
   createKeyframe,
   createLayerOfKind,
   createProject,
+  resolveOutputLayer,
   createTransition,
   defaultValueForFieldType,
+  frameCueErrors,
+  getTotalFrames,
   getResolvedLayerAnimationTracks,
+  isMediaPaint,
+  isNodosTypeName,
   isProjectSourcePath,
   migrateProject,
+  validateRendererPluginSnapshot,
   PROJECT_DOCUMENT_VERSION,
   type Element,
   type FieldDefinition,
@@ -23,6 +29,8 @@ import {
 } from '@ograf-editor/scene-model';
 import type { CompiledGraphicDescriptor, OGrafManifest } from '@ograf-editor/ograf-types';
 import { validateManifest, validateProject } from '@ograf-editor/validation';
+import { restoreFieldExposureDefinition } from './fieldExposure';
+import { assertSupportedStudioDocumentName } from './studioDocumentFormat';
 
 const MAX_PACKAGE_BYTES = 128 * 1024 * 1024;
 const UTF8 = new TextDecoder();
@@ -36,6 +44,7 @@ const SUPPORTED_ELEMENTS = new Set<Element['type']>([
   'lottie',
   'pattern',
   'shader',
+  'chart',
 ]);
 
 type UnknownRecord = Record<string, unknown>;
@@ -122,6 +131,10 @@ function mimeTypeForPath(path: string): string {
       return 'image/webp';
     case 'svg':
       return 'image/svg+xml';
+    case 'mp4':
+      return 'video/mp4';
+    case 'webm':
+      return 'video/webm';
     default:
       return 'application/octet-stream';
   }
@@ -631,6 +644,7 @@ function projectFromManifest(
   return createProject({
     id: manifest.id,
     name: manifest.name,
+    outputLayer: resolveOutputLayer(manifest.v_layer),
     description: manifest.description ?? '',
     version: manifest.version ?? '0.1.0',
     author: manifest.author ? clone(manifest.author) : { name: '' },
@@ -709,20 +723,65 @@ function makeAssetResolver(
       return source;
     }
     const mimeType = mimeTypeForPath(path);
-    if (!mimeType.startsWith('image/')) {
+    if (!mimeType.startsWith('image/') && !mimeType.startsWith('video/')) {
       warnings.push(
         `Resource "${path}" is not a supported editor image asset and was left unchanged.`,
       );
       return source;
     }
     const dataUri = `data:${mimeType};base64,${bytesToBase64(bytes)}`;
-    const asset = createAsset({ name: fileNameFromPath(path), dataUri, mimeType });
+    const asset = createAsset({
+      name: fileNameFromPath(path),
+      dataUri,
+      mimeType,
+      kind: mimeType.startsWith('video/') ? 'media' : 'image',
+    });
     assets.push(asset);
     const reference = `asset:${asset.id}`;
     referenceBySource.set(source, reference);
     referenceBySource.set(path, reference);
     return reference;
   };
+}
+
+function restoreNodosInputTypes(field: FieldDefinition, types: unknown): void {
+  if (!isRecord(types)) return;
+  if (isNodosTypeName(types.nodosType)) field.nodosType = types.nodosType;
+  const properties = types.properties;
+  if (isRecord(properties)) {
+    for (const property of field.properties) {
+      if (Object.hasOwn(properties, property.key))
+        restoreNodosInputTypes(property, properties[property.key]);
+    }
+  }
+  if (field.items) restoreNodosInputTypes(field.items, types.items);
+}
+
+function restoreNodosInputFields(
+  metadata: unknown,
+  fields: ReadonlyMap<string, FieldDefinition>,
+  warnings: string[],
+): string[] | undefined {
+  if (metadata === undefined) return undefined;
+  if (!Array.isArray(metadata)) {
+    warnings.push('The Nodos input selection was malformed and was cleared.');
+    return [];
+  }
+  const ids = new Set<string>();
+  for (const entry of metadata) {
+    if (!isRecord(entry) || typeof entry.key !== 'string') {
+      warnings.push('A malformed entry in the Nodos input selection was skipped.');
+      continue;
+    }
+    const field = fields.get(entry.key);
+    if (!field) {
+      warnings.push(`Nodos input "${entry.key}" was absent from the imported data fields.`);
+      continue;
+    }
+    restoreNodosInputTypes(field, entry.nativeTypes);
+    ids.add(field.id);
+  }
+  return [...ids];
 }
 
 function projectFromDescriptor(
@@ -740,6 +799,26 @@ function projectFromDescriptor(
   const fieldByKey = new Map(dataFields.map((field) => [field.key, field]));
   const layers: Layer[] = [];
   const mainDirectory = dirname(mainPath);
+  const rendererPlugins = (descriptor.rendererPlugins ?? []).map((compiled) => {
+    const { moduleUrl, ...snapshot } = compiled;
+    const errors = validateRendererPluginSnapshot(snapshot);
+    if (errors.length) throw new Error(`Cannot import renderer plugin: ${errors.join(' ')}`);
+    if (moduleUrl) {
+      const sourcePath = resolvePackagePath(mainDirectory, moduleUrl);
+      const sourceBytes = sourcePath ? entries.get(sourcePath) : undefined;
+      if (sourceBytes && decodeText(sourceBytes) !== snapshot.source)
+        throw new Error(
+          `Renderer plugin ${snapshot.manifest.id} package source differs from its pinned snapshot.`,
+        );
+      const licensePath = sourcePath ? `${dirname(sourcePath)}/LICENSE.txt` : undefined;
+      const licenseBytes = licensePath ? entries.get(licensePath) : undefined;
+      if (licenseBytes && decodeText(licenseBytes) !== snapshot.licenseText)
+        throw new Error(
+          `Renderer plugin ${snapshot.manifest.id} package license differs from its pinned snapshot.`,
+        );
+    }
+    return clone(snapshot);
+  });
   const manifestDirectory = dirname(manifestPath);
   const ordinaryById = new Map(descriptor.layers.map((layer) => [layer.id, layer]));
   const collectionsById = new Map(
@@ -788,6 +867,28 @@ function projectFromDescriptor(
       element.src = resolveAsset(element.src, mainDirectory);
     if (element.type === 'image-sequence') {
       element.frames = element.frames.map((frame) => resolveAsset(frame, mainDirectory));
+    }
+    if ('fill' in element && isMediaPaint(element.fill)) {
+      element.fill =
+        element.fill.source.kind === 'clip'
+          ? {
+              ...element.fill,
+              source: {
+                ...element.fill.source,
+                src: resolveAsset(element.fill.source.src, mainDirectory),
+              },
+            }
+          : {
+              ...element.fill,
+              source: {
+                ...element.fill.source,
+                ...(element.fill.source.fallback
+                  ? {
+                      fallback: resolveAsset(element.fill.source.fallback, mainDirectory),
+                    }
+                  : {}),
+              },
+            };
     }
     const layer = createLayerOfKind(element.type);
     layer.id = compiled.id;
@@ -881,6 +982,11 @@ function projectFromDescriptor(
     ];
   });
 
+  const nodosInputFieldIds = restoreNodosInputFields(
+    descriptor.nodosInputFields,
+    fieldByKey,
+    warnings,
+  );
   const composition = createComposition({
     name: manifest.name,
     width: descriptor.width,
@@ -891,7 +997,9 @@ function projectFromDescriptor(
     keyframes: lifecycle.keyframes,
     transitions: lifecycle.transitions,
     dataFields,
+    ...(nodosInputFieldIds === undefined ? {} : { nodosInputFieldIds }),
     runtimeCollections,
+    rendererPlugins,
     patterns: [
       ...new Map([
         ...compiledEntries.flatMap(({ compiled }) =>
@@ -909,11 +1017,15 @@ function projectFromDescriptor(
     customActions: importCustomActions(manifest),
     assets,
   });
+  const cueErrors = frameCueErrors(descriptor.frameCues, getTotalFrames(composition));
+  if (cueErrors.length) warnings.push(...cueErrors.map((error) => `Ignored frame cues: ${error}`));
+  else if (descriptor.frameCues) composition.frameCues = clone(descriptor.frameCues);
   for (const layer of composition.layers)
     if (layer.element.type === 'pattern') delete layer.element.definition;
   return createProject({
     id: manifest.id,
     name: manifest.name,
+    outputLayer: resolveOutputLayer(manifest.v_layer),
     description: manifest.description ?? '',
     version: manifest.version ?? '0.1.0',
     author: manifest.author ? clone(manifest.author) : { name: '' },
@@ -954,8 +1066,27 @@ async function importEntries(entries: Map<string, Uint8Array>): Promise<OgrafImp
   const warnings: string[] = [];
   addManifestValidationWarnings(manifest, warnings);
 
+  const manifestDirectory = dirname(manifestPath);
+  let mainPath = '';
+  try {
+    mainPath = resolvePackagePath(manifestDirectory, manifest.main) ?? '';
+  } catch {
+    warnings.push(`Manifest main path "${manifest.main}" is unsafe.`);
+  }
+  const mainBytes = mainPath ? entries.get(mainPath) : undefined;
+  const mainSource = mainBytes ? decodeText(mainBytes) : '';
+  if (
+    Object.prototype.hasOwnProperty.call(manifest, 'v_ografTransitionLogic') ||
+    /\b(?:const|let|var)\s+exportedTransitionDescriptor\s*=/.test(mainSource)
+  ) {
+    throw new Error(
+      'This is a coordinated playout runtime package. Use File → Open… to open the original .ogs document for editing. Import OGraf cannot recover its complete template set, shared scene, and routes from the runtime package.',
+    );
+  }
+
   const embedded = importEmbeddedProject(entries);
   if (embedded) {
+    embedded.outputLayer = resolveOutputLayer(manifest.v_layer);
     warnings.push(
       'The package contained editable .ogs source; it was preferred over reverse conversion.',
     );
@@ -968,21 +1099,22 @@ async function importEntries(entries: Map<string, Uint8Array>): Promise<OgrafImp
   }
 
   const dataFields = fieldsFromManifest(manifest, warnings);
-  const manifestDirectory = dirname(manifestPath);
-  let mainPath = '';
-  try {
-    mainPath = resolvePackagePath(manifestDirectory, manifest.main) ?? '';
-  } catch {
-    warnings.push(`Manifest main path "${manifest.main}" is unsafe.`);
-  }
-  const mainBytes = mainPath ? entries.get(mainPath) : undefined;
   if (!mainBytes) {
     warnings.push(
       `The manifest entry module "${manifest.main}" was not selected; only manifest metadata was imported.`,
     );
   }
-  const descriptor = mainBytes ? extractCompiledDescriptor(decodeText(mainBytes), warnings) : null;
+  const descriptor = mainBytes ? extractCompiledDescriptor(mainSource, warnings) : null;
   if (descriptor) {
+    if (descriptor.dataExposure && Array.isArray(descriptor.sourceDataFields)) {
+      for (const source of descriptor.sourceDataFields) {
+        if (!Object.hasOwn(descriptor.dataExposure, source.key)) continue;
+        const index = dataFields.findIndex((field) => field.key === source.key);
+        const recovered = restoreFieldExposureDefinition(source, dataFields[index]);
+        if (index < 0) dataFields.push(recovered);
+        else dataFields[index] = recovered;
+      }
+    }
     const project = projectFromDescriptor(
       manifest,
       descriptor,
@@ -1036,6 +1168,7 @@ export async function importOgrafData(
   fileName: string,
   data: ArrayBuffer | Uint8Array | string,
 ): Promise<OgrafImportResult> {
+  assertSupportedStudioDocumentName(fileName);
   if (/\.zip$/i.test(fileName)) {
     const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
     return importEntries(await entriesFromZip(bytes));
@@ -1067,6 +1200,7 @@ async function importSelectedFiles(files: readonly File[]): Promise<OgrafImportR
   const entries = new Map<string, Uint8Array>();
   let total = 0;
   for (const file of files) {
+    assertSupportedStudioDocumentName(file.name);
     const path = normalizePackagePath(file.webkitRelativePath || file.name);
     const bytes = new Uint8Array(await file.arrayBuffer());
     total += bytes.byteLength;

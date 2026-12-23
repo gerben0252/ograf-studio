@@ -13,15 +13,18 @@
     "@ograf-editor/authoring-core": "*",
     "@ograf-editor/codegen": "*",
     "@ograf-editor/scene-model": "*",
-    "jszip": "^3.10.1",
+    "jszip": "^3.10.2",
     "zod": "^4.3.6"
   },
   "devDependencies": {
-    "@types/node": "^24.13.3",
+    "@types/node": "^22.20.5",
     "typescript": "~6.0.2"
   },
   "exports": {
     ".": "./src/index.ts",
-    "./chat-references": "./src/chatReferences.ts"
+    "./chat-references": "./src/chatReferences.ts",
+    "./playout": "./src/playoutSchemas.ts",
+    "./template-set-storage": "./src/templateSetStorage.ts",
+    "./template-transfer-review": "./src/templateTransferReview.ts"
   }
 }

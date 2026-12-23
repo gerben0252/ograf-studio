@@ -1,6 +1,12 @@
 import { clipPathSvgForParentBounds } from './clipping';
+import { layerCropPolygon } from './layerCrop';
 import { effectStackToSvg, effectStackPadding } from './effectRendering';
-import { getPaintAtFrame } from './layerAnimation';
+import {
+  DEFAULT_REVEAL_THRESHOLD,
+  getPaintAtFrame,
+  getStrokeWidthAtFrame,
+  getTrackValueAtFrame,
+} from './layerAnimation';
 import { relativeTransformMatrix } from './masking';
 import { tilingSvgContent } from './tilingSvg';
 import { escapeSvgAttribute as esc, svgMaskSourceContent } from './svgPaint';
@@ -9,6 +15,7 @@ import type {
   LayerAnimationTracks,
   LayerEffects,
   LayerMask,
+  LayerCrop,
   LayerTransform,
 } from './types';
 
@@ -18,6 +25,7 @@ export interface MaskRenderLayer {
   isVisible: boolean;
   mask?: LayerMask | null;
   clipParentId?: string | null;
+  crop?: LayerCrop;
 }
 export interface MaskRenderState {
   transform: LayerTransform;
@@ -50,11 +58,33 @@ export function layerMaskSvg(
       const element = source.element;
       const resolved =
         element.type === 'path' || element.type === 'rectangle' || element.type === 'ellipse'
-          ? { ...element, fill: getPaintAtFrame(element.fill, state.paintTracks, state.paintFrame) }
+          ? {
+              ...element,
+              fill: getPaintAtFrame(element.fill, state.paintTracks, state.paintFrame),
+              strokeWidth: getStrokeWidthAtFrame(
+                state.paintTracks.strokeWidth ?? [],
+                state.paintFrame,
+                element.strokeWidth,
+              ),
+            }
           : element;
       content =
         source.element.type === 'pattern' && source.element.definition
-          ? `<svg data-ograf-pattern-source="${esc(source.id)}" width="${state.transform.width}" height="${state.transform.height}" viewBox="0 0 ${source.element.definition.width} ${source.element.definition.height}" preserveAspectRatio="none">${tilingSvgContent({ ...source.element, fill: getPaintAtFrame(source.element.fill, state.paintTracks, state.paintFrame) }, `${maskId}-pattern`, state.patternFrame ?? 0, mask.mode === 'path')}</svg>`
+          ? `<svg data-ograf-pattern-source="${esc(source.id)}" width="${state.transform.width}" height="${state.transform.height}" viewBox="0 0 ${source.element.definition.width} ${source.element.definition.height}" preserveAspectRatio="none">${tilingSvgContent(
+              {
+                ...source.element,
+                fill: getPaintAtFrame(source.element.fill, state.paintTracks, state.paintFrame),
+              },
+              `${maskId}-pattern`,
+              state.patternFrame ?? 0,
+              mask.mode === 'path',
+              getTrackValueAtFrame(
+                state.paintTracks.revealThreshold ?? [],
+                state.paintFrame,
+                source.element.revealThreshold ?? DEFAULT_REVEAL_THRESHOLD,
+              ),
+              state.transform,
+            )}</svg>`
           : svgMaskSourceContent(
               resolved,
               state.transform.width,
@@ -88,6 +118,11 @@ export function layerMaskSvg(
             content = `<g clip-path="url(#${maskId}-clip)">${content}</g>`;
           }
         }
+      }
+      if (source.crop) {
+        const points = layerCropPolygon(source.crop);
+        defs += `<clipPath id="${maskId}-crop"><polygon points="${points.map((point) => `${point.x * state.transform.width},${point.y * state.transform.height}`).join(' ')}"/></clipPath>`;
+        content = `<g clip-path="url(#${maskId}-crop)">${content}</g>`;
       }
       content = `<g transform="matrix(${relativeTransformMatrix(state.transform, targetState.transform).join(' ')})" opacity="${mask.mode === 'path' ? 1 : state.transform.opacity}">${content}</g>`;
     }

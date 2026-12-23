@@ -7,8 +7,14 @@ import type {
   ShaderElement,
   ShaderParameterDefinition,
   ShaderParameterValue,
+  ShaderPackProvenance,
 } from './types';
 import { normalizeShaderParameterValue, parseShaderParameters } from './shaderParameters';
+import {
+  MAX_RENDERER_PLUGIN_LICENSE_BYTES,
+  rendererPluginByteLength,
+  validateRendererPluginReference,
+} from './rendererPlugins';
 
 export const MAX_SHADER_SOURCE_BYTES = 256 * 1024;
 export const MAX_SHADER_NAME_LENGTH = 128;
@@ -34,6 +40,70 @@ export function normalizeShaderImageInput(input: ShaderImageInput): ShaderImageI
     wrap: input.wrap ?? 'repeat',
     filter: input.filter ?? 'linear',
   };
+}
+
+/** Copied attribution is portable and does not require the originating pack to stay installed. */
+export function shaderPackProvenanceErrors(value: unknown): string[] {
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    return ['Shader pack provenance must be an object.'];
+  const provenance = value as Record<string, unknown>;
+  const errors = Object.keys(provenance)
+    .filter(
+      (key) =>
+        !['reference', 'presetId', 'packName', 'license', 'licenseText', 'author'].includes(key),
+    )
+    .map((key) => `Shader pack provenance has unknown field ${key}.`);
+  if (
+    provenance.reference &&
+    typeof provenance.reference === 'object' &&
+    !Array.isArray(provenance.reference)
+  ) {
+    for (const key of Object.keys(provenance.reference))
+      if (!['id', 'version', 'sha256'].includes(key))
+        errors.push(`Shader pack provenance reference has unknown field ${key}.`);
+    const reference = provenance.reference as Record<string, unknown>;
+    if (
+      (typeof reference.id === 'string' && reference.id.length > 128) ||
+      (typeof reference.version === 'string' && reference.version.length > 128)
+    )
+      errors.push('Shader pack provenance reference identity is too long.');
+  }
+  errors.push(
+    ...validateRendererPluginReference(provenance.reference).map(
+      (error) => `Shader pack provenance: ${error}`,
+    ),
+  );
+  if (
+    typeof provenance.presetId !== 'string' ||
+    !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(provenance.presetId) ||
+    ['constructor', 'prototype', '__proto__'].includes(provenance.presetId)
+  )
+    errors.push('Shader pack provenance presetId is invalid.');
+  for (const [key, maximum] of [
+    ['packName', 200],
+    ['license', 128],
+    ['author', 200],
+  ] as const) {
+    const field = provenance[key];
+    if (key === 'author' && field === undefined) continue;
+    if (typeof field !== 'string' || !field.trim() || field.length > maximum)
+      errors.push(
+        `Shader pack provenance ${key} must be non-empty, at most ${maximum} characters.`,
+      );
+  }
+  if (
+    typeof provenance.licenseText !== 'string' ||
+    !provenance.licenseText.trim() ||
+    rendererPluginByteLength(provenance.licenseText) > MAX_RENDERER_PLUGIN_LICENSE_BYTES
+  )
+    errors.push('Shader pack provenance licenseText must be non-empty and at most 128 KiB.');
+  return errors;
+}
+
+function normalizeShaderPackProvenance(value: ShaderPackProvenance): ShaderPackProvenance {
+  const errors = shaderPackProvenanceErrors(value);
+  if (errors.length) throw new Error(errors.join(' '));
+  return { ...value, reference: { ...value.reference } };
 }
 
 export function cloneShaderParameters(
@@ -83,8 +153,12 @@ export function hasElementShaderPaint(element: Element): boolean {
 }
 
 export function shaderPaintConflictsWithBinding(element: Element, target: string): boolean {
+  const fill = getElementFill(element);
+  const dynamicFill =
+    isShaderPaint(fill) ||
+    (!!fill && typeof fill === 'object' && 'type' in fill && fill.type === 'media');
   return (
-    (!!getElementShaderPaint(element) && (target === 'fill' || target.startsWith('fill.stops['))) ||
+    (dynamicFill && (target === 'fill' || target.startsWith('fill.stops['))) ||
     (!!getElementShaderPaint(element, 'stroke') && target === 'strokePaint')
   );
 }
@@ -136,17 +210,21 @@ let sourceInspectionBytes = 0;
 const MAX_CACHED_SHADER_SOURCES = 32;
 const MAX_CACHED_SHADER_BYTES = 8 * 1024 * 1024;
 
+function copyShaderParameter(parameter: ShaderParameterDefinition): ShaderParameterDefinition {
+  return {
+    ...parameter,
+    defaultValue: Array.isArray(parameter.defaultValue)
+      ? [...parameter.defaultValue]
+      : parameter.defaultValue,
+  };
+}
+
 function copyShaderInspection(inspection: ShaderInspection): ShaderInspection {
   return {
     ...inspection,
     errors: [...inspection.errors],
     warnings: [...inspection.warnings],
-    parameters: inspection.parameters.map((parameter) => ({
-      ...parameter,
-      defaultValue: Array.isArray(parameter.defaultValue)
-        ? [...parameter.defaultValue]
-        : parameter.defaultValue,
-    })),
+    parameters: inspection.parameters.map(copyShaderParameter),
   };
 }
 
@@ -161,6 +239,9 @@ export function normalizeShaderElement(element: Partial<ShaderElement> = {}): Sh
     resolutionScale: element.resolutionScale ?? 1,
     parameters: cloneShaderParameters(element.parameters),
     ...(element.inputImage ? { inputImage: normalizeShaderImageInput(element.inputImage) } : {}),
+    ...(element.packProvenance !== undefined
+      ? { packProvenance: normalizeShaderPackProvenance(element.packProvenance) }
+      : {}),
   };
 }
 
@@ -218,12 +299,12 @@ function inspectShaderSourceUncached(source: unknown): ShaderInspection {
   };
 }
 
-/** Source contracts are immutable; keyed uniform updates must not reparse unchanged GLSL. */
-export function inspectShaderSource(source: unknown): ShaderInspection {
+/** Keep the cached source contract private to preserve its definitions across callers. */
+function shaderSourceContract(source: unknown): ShaderInspection {
   if (typeof source !== 'string' || source.length > MAX_SHADER_SOURCE_BYTES)
     return inspectShaderSourceUncached(source);
   const cached = sourceInspections.get(source);
-  if (cached) return copyShaderInspection(cached.inspection);
+  if (cached) return cached.inspection;
   const inspection = inspectShaderSourceUncached(source);
   const bytes = new TextEncoder().encode(source).byteLength;
   if (bytes <= MAX_SHADER_SOURCE_BYTES) {
@@ -239,17 +320,42 @@ export function inspectShaderSource(source: unknown): ShaderInspection {
     sourceInspections.set(source, { bytes, inspection });
     sourceInspectionBytes += bytes;
   }
-  return copyShaderInspection(inspection);
+  return inspection;
+}
+
+export function inspectShaderSource(source: unknown): ShaderInspection {
+  return copyShaderInspection(shaderSourceContract(source));
+}
+
+const parametersByContract = new WeakMap<
+  ShaderInspection,
+  Map<string, ShaderParameterDefinition>
+>();
+
+function shaderParametersByName(inspection: ShaderInspection) {
+  let parameters = parametersByContract.get(inspection);
+  if (!parameters) {
+    parameters = new Map(inspection.parameters.map((parameter) => [parameter.name, parameter]));
+    parametersByContract.set(inspection, parameters);
+  }
+  return parameters;
+}
+
+/** Look up one definition. Binding callers still validate the entire paint. */
+export function shaderParameterDefinition(
+  source: string,
+  name: string,
+): ShaderParameterDefinition | undefined {
+  const parameter = shaderParametersByName(shaderSourceContract(source)).get(name);
+  return parameter ? copyShaderParameter(parameter) : undefined;
 }
 
 export function resolveShaderParameters(
   element: ShaderElement,
 ): Record<string, ShaderParameterValue> {
-  const inspection = inspectShaderSource(element.fragmentSource);
+  const inspection = shaderSourceContract(element.fragmentSource);
   if (!inspection.valid) throw new Error(inspection.errors.join('\n'));
-  const definitions = new Map(
-    inspection.parameters.map((definition) => [definition.name, definition]),
-  );
+  const definitions = shaderParametersByName(inspection);
   const values = element.parameters ?? {};
   if (!values || typeof values !== 'object' || Array.isArray(values))
     throw new Error('Shader parameters must be an object keyed by exposed symbol name.');
@@ -274,6 +380,8 @@ export function inspectShaderElement(
   options: { channel0Provided?: boolean } = {},
 ): ShaderInspection {
   const inspection = inspectShaderSource(element.fragmentSource);
+  if (element.packProvenance !== undefined)
+    inspection.errors.push(...shaderPackProvenanceErrors(element.packProvenance));
   if (
     element.name !== undefined &&
     (typeof element.name !== 'string' || element.name.trim().length > MAX_SHADER_NAME_LENGTH)
@@ -338,4 +446,12 @@ export function inspectShaderElement(
   }
   inspection.valid = inspection.errors.length === 0;
   return inspection;
+}
+
+/** Library copies may be standalone paints or post-processes awaiting a stack's iChannel0. */
+export function inspectShaderResourcePaint(paint: ShaderPaint): ShaderInspection {
+  const standalone = inspectShaderElement(paint);
+  if (standalone.valid || paint.inputImage) return standalone;
+  const effect = inspectShaderElement(paint, { channel0Provided: true });
+  return effect.valid ? effect : standalone;
 }

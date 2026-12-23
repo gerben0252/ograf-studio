@@ -1,30 +1,1017 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { AddressInfo } from 'node:net';
 import { WebSocket } from 'ws';
-import { readFile } from 'node:fs/promises';
+import { readFile, unlink } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import JSZip from 'jszip';
+import * as z from 'zod/v4';
 import {
   computeKeyframeFrames,
+  getEffectStack,
   getLayerTransformAtFrame,
+  getLayerPropertyValueAtFrame,
   createLayerOfKind,
   createLayerKeyframe,
   createDefaultTransform,
   createLayerPropertyKeyframe,
+  createMediaCue,
+  createMediaPaint,
+  createComponentGraphContext,
+  NODOS_TEXTURE_SLOTS,
   createProject,
   createShaderResource,
+  createDefaultGradient,
+  createShaderPaint,
+  templateThumbnailName,
 } from '@ograf-editor/scene-model';
 import { createOGrafAuthoringHost } from './index';
+import { buildNodosInputContract } from '@ograf-editor/codegen';
 import {
   createOGrafToolRecords,
   filterInAppToolRecords,
+  providerToolDefinition,
   providerToolWireBytes,
 } from '@ograf-editor/agent-tools';
+
+it('keeps passive MCP subscriptions outside the authoring lock and closes them on shutdown', async () => {
+  const { httpServer, chat, closeMcp } = createOGrafAuthoringHost();
+  const claim = vi.spyOn(chat, 'beginExternalRequest').mockReturnValue(null);
+  const controller = new AbortController();
+  await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+  try {
+    const { port } = httpServer.address() as AddressInfo;
+    const endpoint = `http://127.0.0.1:${port}/mcp`;
+    const headers = {
+      Accept: 'application/json, text/event-stream',
+      'Content-Type': 'application/json',
+    };
+    const subscription = await fetch(endpoint, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        ...headers,
+        'MCP-Protocol-Version': '2026-07-28',
+        'Mcp-Method': 'subscriptions/listen',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'subscriptions/listen',
+        params: {
+          notifications: { toolsListChanged: true },
+          _meta: {
+            'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+            'io.modelcontextprotocol/clientInfo': { name: 'subscription-test', version: '1.0.0' },
+            'io.modelcontextprotocol/clientCapabilities': {},
+          },
+        },
+      }),
+    });
+    expect(subscription.status).toBe(200);
+    expect(subscription.headers.get('content-type')).toContain('text/event-stream');
+    expect(claim).not.toHaveBeenCalled();
+
+    const blocked = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'ograf_get_capabilities' },
+      }),
+    });
+    expect(blocked.status).toBe(423);
+    await expect(blocked.json()).resolves.toMatchObject({ error: { code: -32004 } });
+    expect(claim).toHaveBeenCalledOnce();
+
+    await closeMcp();
+    const notifications = await subscription.text();
+    expect(notifications).toContain('notifications/subscriptions/acknowledged');
+    expect(notifications).toContain('"resultType":"complete"');
+  } finally {
+    controller.abort();
+    claim.mockRestore();
+    await closeMcp();
+    await new Promise<void>((resolve, reject) =>
+      httpServer.close((error) => (error ? reject(error) : resolve())),
+    );
+  }
+});
 
 describe('OGraf MCP authoring host', () => {
   const host = createOGrafAuthoringHost();
   const client = new Client({ name: 'ograf-mcp-test', version: '1.0.0' });
+  const testPrompt = 'Create a template for this test.';
+  const createProjectViaMcp = (sessionId: string, name?: string) =>
+    client.callTool({
+      name: 'ograf_create_project',
+      arguments: { sessionId, name, originalPrompt: testPrompt },
+    });
+  const createPromptedFixture = (sessionId: string) =>
+    host.workspace.create(
+      sessionId,
+      createProject({ authoringPrompts: [{ id: 'test-original-prompt', text: testPrompt }] }),
+    );
   let testEditorSocket: WebSocket | null = null;
+
+  it.each([false, true])('authors Nodos pin selection over MCP (legacy: %s)', async (legacy) => {
+    const sessionId = `mcp-nodos-pins-${legacy}`;
+    const source = createProject({
+      authoringPrompts: [{ id: 'test-original-prompt', text: testPrompt }],
+    });
+    if (legacy) delete source.compositions[0]!.nodosInputFieldIds;
+    const session = host.workspace.create(sessionId, source);
+    const apply = (expectedRevision: number, operations: Array<Record<string, unknown>>) =>
+      client.callTool({
+        name: 'ograf_apply_operations',
+        arguments: { sessionId, expectedRevision, operations },
+      });
+
+    const created = await apply(0, [
+      { type: 'add_data_field', fieldType: 'text', key: 'headline' },
+      {
+        type: 'add_data_field',
+        fieldType: 'text',
+        key: 'TitleInput1',
+        label: 'Program title',
+        nodosType: 'string',
+        exposeToNodos: true,
+      },
+    ]);
+    expect(created.isError, JSON.stringify(created.content)).not.toBe(true);
+    const main = session.snapshot().project.compositions[0]!;
+    const title = main.dataFields.find(({ key }) => key === 'TitleInput1')!;
+    expect(title.nodosType).toBe('string');
+    expect(buildNodosInputContract(main)).toMatchObject({
+      inputs: [
+        ...(legacy ? [{ name: 'headline', type: 'string' }] : []),
+        { name: 'TitleInput1', type: 'string', displayName: 'Program title' },
+      ],
+    });
+    const read = await client.callTool({
+      name: 'ograf_get_project',
+      arguments: { sessionId, include: ['dataFields'] },
+    });
+    expect(read.structuredContent).toMatchObject({
+      project: { compositions: [{ nodosInputFieldIds: main.nodosInputFieldIds }] },
+    });
+
+    const cleared = await apply(1, [
+      { type: 'update_data_field', fieldKey: 'TitleInput1', exposeToNodos: false },
+      { type: 'update_data_field', fieldKey: 'headline', exposeToNodos: false },
+    ]);
+    expect(cleared.isError, JSON.stringify(cleared.content)).not.toBe(true);
+    const clearedMain = session.snapshot().project.compositions[0]!;
+    expect(clearedMain.nodosInputFieldIds).toEqual([]);
+    expect(buildNodosInputContract(clearedMain)).toMatchObject({ inputs: [] });
+
+    const invalid = await apply(2, [
+      {
+        type: 'update_data_field',
+        fieldKey: 'TitleInput1',
+        exposeToOgraf: false,
+        exposeToNodos: true,
+      },
+    ]);
+    expect(invalid.isError).toBe(true);
+    expect(JSON.stringify(invalid.content)).toContain('before selecting it as a Nodos input');
+    expect(session.snapshot().revision).toBe(2);
+
+    const selected = await apply(2, [
+      { type: 'update_data_field', fieldKey: 'headline', exposeToNodos: true },
+    ]);
+    expect(selected.isError, JSON.stringify(selected.content)).not.toBe(true);
+    expect(buildNodosInputContract(session.snapshot().project.compositions[0]!)).toMatchObject({
+      inputs: [{ name: 'headline', type: 'string' }],
+    });
+  });
+
+  it('routes MCP live paints, backgrounds and media cues by input type, independently of the name', async () => {
+    const sessionId = 'live-input-routing';
+    const session = createPromptedFixture(sessionId);
+    const apply = (operations: unknown[], mode = 'apply') =>
+      client.callTool({
+        name: 'ograf_apply_operations',
+        arguments: { sessionId, expectedRevision: session.revision, operations, mode },
+      });
+    const source = (inputType: string, tag: string) => ({ kind: 'live', inputType, tag });
+    const fill = (inputType: string, tag: string) => ({
+      type: 'media',
+      source: source(inputType, tag),
+    });
+    const cue = createMediaCue({
+      id: 'studio',
+      name: 'Program',
+      activeSourceId: 'camera',
+      sources: [
+        {
+          id: 'camera',
+          name: 'Camera',
+          kind: 'live',
+          inputType: 'other',
+          tag: 'İstanbul kamera',
+          studioLabel: 'Host',
+          fallback: 'poster.png',
+        },
+      ],
+    });
+    const operations = [
+      { type: 'set_composition', backgroundPaint: fill('other', 'TextureInput1') },
+      {
+        type: 'add_layer',
+        kind: 'rectangle',
+        name: 'Plate',
+        element: { fill: fill('nodos', 'TextureInput16') },
+      },
+      { type: 'set_media_cue', cue },
+    ];
+    const preview = await apply(operations, 'dry-run');
+    expect(preview.isError, JSON.stringify(preview.content)).not.toBe(true);
+    expect(session.revision).toBe(0);
+    const result = await apply(operations);
+    expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+    const read = await client.callTool({
+      name: 'ograf_get_project',
+      arguments: { sessionId, include: ['elements'] },
+    });
+    expect(read.structuredContent).toMatchObject({
+      project: {
+        compositions: [
+          {
+            backgroundPaint: fill('other', 'TextureInput1'),
+            layers: [{ element: { fill: fill('nodos', 'TextureInput16') } }],
+            mediaCues: [{ sources: cue.sources }],
+          },
+        ],
+      },
+    });
+    const pins = () => buildNodosInputContract(session.snapshot().project.compositions[0]!);
+    expect(pins()).toMatchObject({
+      inputs: [{ name: 'TextureInput16', type: 'nos.sys.vulkan.Texture' }],
+    });
+    const cueWith = (inputType: string, tag: string, fallback?: string) => ({
+      type: 'set_media_cue',
+      cueId: cue.id,
+      cue: { sources: [{ id: 'camera', name: 'Camera', ...source(inputType, tag), fallback }] },
+    });
+    const update = (inputType: string, tag: string) => ({
+      type: 'update_element',
+      layerName: 'Plate',
+      patch: { fill: fill(inputType, tag) },
+    });
+    for (const bad of [
+      update('nodos', 'TextureInput01'),
+      update('bad', 'TextureInput1'),
+      cueWith('nodos', 'Camera'),
+      { type: 'set_composition', backgroundPaint: fill('nodos', 'TextureInput17') },
+    ]) {
+      const invalid = await apply([update('other', 'Studio'), bad]);
+      expect(invalid.isError).toBe(true);
+      expect(session.revision).toBe(1);
+    }
+    const rerouted = await apply([
+      update('other', 'TextureInput16'),
+      cueWith('nodos', 'TextureInput1'),
+    ]);
+    expect(rerouted.isError, JSON.stringify(rerouted.content)).not.toBe(true);
+    const liveSource = () => session.snapshot().project.compositions[0]!.mediaCues[0]!.sources[0]!;
+    expect(liveSource()).toMatchObject({ fallback: 'poster.png', inputType: 'nodos' });
+    const clear = await apply([cueWith('nodos', 'TextureInput1', '')]);
+    expect(clear.isError, JSON.stringify(clear.content)).not.toBe(true);
+    expect(liveSource()).not.toHaveProperty('fallback');
+    expect(pins()).toMatchObject({
+      inputs: [{ name: 'TextureInput1', type: 'nos.sys.vulkan.Texture' }],
+    });
+    const caps = await client.callTool({
+      name: 'ograf_get_capabilities',
+      arguments: { sections: ['elements'] },
+    });
+    expect(caps.structuredContent).toMatchObject({
+      paintSchemas: {
+        media: { liveTag: { inputTypes: ['nodos', 'other'], nodosSlots: NODOS_TEXTURE_SLOTS } },
+      },
+    });
+  });
+
+  it('stores ordinary text direction through MCP and preserves ticker travel direction', async () => {
+    const sessionId = 'mcp-text-direction';
+    const project = createProject({
+      authoringPrompts: [{ id: 'test-original-prompt', text: testPrompt }],
+    });
+    const legacy = createLayerOfKind('text');
+    legacy.name = 'Old headline';
+    Object.assign(legacy.element, { textDirection: 'rtl' });
+    project.compositions[0]!.layers.push(legacy);
+    const session = host.workspace.create(sessionId, project);
+    const apply = (expectedRevision: number, operations: Array<Record<string, unknown>>) =>
+      client.callTool({
+        name: 'ograf_apply_operations',
+        arguments: { sessionId, expectedRevision, operations },
+      });
+    const element = (name: string) =>
+      session.snapshot().project.compositions[0]!.layers.find((layer) => layer.name === name)!
+        .element;
+
+    const created = await apply(0, [
+      {
+        type: 'add_layer',
+        kind: 'text',
+        name: 'Canonical headline',
+        element: { content: 'پاکستان ABC 123', language: 'ur', direction: 'rtl' },
+      },
+      {
+        type: 'add_layer',
+        kind: 'text',
+        name: 'Alias headline',
+        element: { textDirection: 'rtl' },
+      },
+      {
+        type: 'add_layer',
+        kind: 'ticker',
+        name: 'Market crawl',
+        element: { direction: 'right', textDirection: 'rtl' },
+      },
+    ]);
+    expect(created.isError, JSON.stringify(created.content)).not.toBe(true);
+    expect(element('Canonical headline')).toMatchObject({ direction: 'rtl', language: 'ur' });
+    expect(element('Alias headline')).toMatchObject({ direction: 'rtl' });
+    expect(element('Alias headline')).not.toHaveProperty('textDirection');
+    expect(element('Market crawl')).toMatchObject({ direction: 'right', textDirection: 'rtl' });
+
+    const updated = await apply(1, [
+      { type: 'update_element', layerName: 'Canonical headline', patch: { textDirection: 'ltr' } },
+      {
+        type: 'update_element',
+        layerName: 'Alias headline',
+        patch: { direction: 'auto', textDirection: 'rtl' },
+      },
+      { type: 'update_element', layerName: 'Old headline', patch: { direction: 'rtl' } },
+      { type: 'update_element', layerName: 'Market crawl', patch: { direction: 'left' } },
+    ]);
+    expect(updated.isError, JSON.stringify(updated.content)).not.toBe(true);
+    expect(element('Canonical headline')).toMatchObject({ direction: 'ltr' });
+    expect(element('Alias headline')).toMatchObject({ direction: 'auto' });
+    expect(element('Old headline')).toMatchObject({ direction: 'rtl' });
+    expect(element('Old headline')).not.toHaveProperty('textDirection');
+    expect(element('Market crawl')).toMatchObject({ direction: 'left', textDirection: 'rtl' });
+
+    const before = session.snapshot();
+    for (const [layerName, direction, message] of [
+      ['Canonical headline', 'left', 'Text direction must be auto, ltr or rtl.'],
+      ['Market crawl', 'rtl', 'Ticker direction must be left or right.'],
+    ]) {
+      const rejected = await apply(2, [
+        { type: 'update_element', layerName, patch: { direction } },
+      ]);
+      expect(rejected.isError).toBe(true);
+      expect(JSON.stringify(rejected.content)).toContain(message);
+      expect(session.snapshot()).toEqual(before);
+    }
+  });
+
+  it('authors seeded text animators and experimental motion blur through existing operations', async () => {
+    const sessionId = 'mcp-text-animators';
+    const session = createPromptedFixture(sessionId);
+    const animator = {
+      id: 'rise',
+      unit: 'character',
+      shape: 'ramp',
+      order: 'random',
+      seed: 42,
+      durationFrames: 25,
+      offsetKeyframes: [
+        { frame: 0, value: -1 },
+        { frame: 25, value: 1 },
+      ],
+      properties: { y: 30, opacity: 0 },
+    };
+    const applied = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: 0,
+        operations: [
+          { type: 'add_layer', kind: 'text', name: 'Headline' },
+          {
+            type: 'update_element',
+            layerName: 'Headline',
+            patch: { textAnimation: { animators: [animator] } },
+          },
+          {
+            type: 'set_layer_layout',
+            layerName: 'Headline',
+            motionBlur: { enabled: true, shutterAngle: 180 },
+          },
+        ],
+      },
+    });
+    expect(applied.isError, JSON.stringify(applied.content)).not.toBe(true);
+    const layer = session.snapshot().project.compositions[0]!.layers[0]!;
+    expect(layer.element).toMatchObject({
+      type: 'text',
+      textAnimation: { animators: [{ ...animator, enabled: true }] },
+    });
+    expect(layer.motionBlur).toEqual({ enabled: true, shutterAngle: 180 });
+    const before = session.snapshot();
+    for (const bad of [
+      {
+        type: 'set_layer_layout',
+        layerName: 'Headline',
+        motionBlur: { enabled: true, shutterAngle: 361 },
+      },
+      {
+        type: 'update_element',
+        layerName: 'Headline',
+        patch: { textAnimation: { animators: [{ ...animator, order: 'nonsense' }] } },
+      },
+    ]) {
+      const rejected = await client.callTool({
+        name: 'ograf_apply_operations',
+        arguments: { sessionId, expectedRevision: 1, operations: [bad] },
+      });
+      expect(rejected.isError, `${JSON.stringify(bad)}: ${JSON.stringify(rejected.content)}`).toBe(
+        true,
+      );
+      expect(session.snapshot()).toEqual(before);
+    }
+    const count = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: 1,
+        operations: [
+          {
+            type: 'update_element',
+            layerName: 'Headline',
+            patch: { textAnimation: { type: 'count-up', countRoll: 'up' } },
+          },
+        ],
+      },
+    });
+    expect(count.isError, JSON.stringify(count.content)).not.toBe(true);
+    expect(session.snapshot().project.compositions[0]!.layers[0]!.element).toMatchObject({
+      textAnimation: { type: 'count-up', countRoll: 'up', animators: [{ id: 'rise' }] },
+    });
+    const gradient = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: 2,
+        operations: [
+          {
+            type: 'update_element',
+            layerName: 'Headline',
+            patch: {
+              fill: createDefaultGradient(),
+              textAnimation: {
+                animators: [
+                  { ...animator, properties: { ...animator.properties, color: '#ff0000' } },
+                ],
+              },
+            },
+          },
+        ],
+      },
+    });
+    expect(gradient.isError, JSON.stringify(gradient.content)).not.toBe(true);
+    const gradientBefore = session.snapshot();
+    const invalidGradient = createDefaultGradient();
+    invalidGradient.stops[0]!.color = 'not-a-color';
+    const invalidPaint = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: 3,
+        operations: [
+          { type: 'update_element', layerName: 'Headline', patch: { fill: invalidGradient } },
+        ],
+      },
+    });
+    expect(invalidPaint.isError).toBe(true);
+    expect(session.snapshot()).toEqual(gradientBefore);
+    const shader = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: 3,
+        operations: [
+          { type: 'update_element', layerName: 'Headline', patch: { fill: createShaderPaint() } },
+        ],
+      },
+    });
+    expect(shader.isError).toBe(true);
+    expect(session.snapshot()).toEqual(gradientBefore);
+    const cleared = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: 3,
+        operations: [
+          { type: 'set_layer_layout', layerName: 'Headline', motionBlur: null },
+          {
+            type: 'update_element',
+            layerName: 'Headline',
+            patch: { textAnimation: { animators: [] } },
+          },
+        ],
+      },
+    });
+    expect(cleared.isError, JSON.stringify(cleared.content)).not.toBe(true);
+    expect(session.snapshot().project.compositions[0]!.layers[0]!.motionBlur).toBeUndefined();
+  });
+  it('authors local review comments, versions and approval atomically through MCP', async () => {
+    const sessionId = 'mcp-review';
+    const session = createPromptedFixture(sessionId);
+    const compositionId = session.snapshot().project.mainCompositionId;
+    const result = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: 0,
+        operations: [
+          {
+            type: 'add_review_comment',
+            id: 'comment-1',
+            compositionId,
+            text: 'Check spacing',
+            author: 'Designer',
+            frame: 0,
+            x: 100,
+            y: 50,
+          },
+          { type: 'set_review_comment_resolved', commentId: 'comment-1', resolved: true },
+          { type: 'save_review_version', id: 'version-1', name: 'First review' },
+          { type: 'set_review_approval', author: 'Designer' },
+        ],
+      },
+    });
+    expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+    const review = session.snapshot().project.review!;
+    expect(review.comments[0]).toMatchObject({
+      id: 'comment-1',
+      text: 'Check spacing',
+      resolved: true,
+      compositionId,
+      x: 100,
+      y: 50,
+    });
+    expect(review.versions[0]).toMatchObject({ id: 'version-1', name: 'First review' });
+    expect(review.versions[0]!.snapshot).not.toHaveProperty('review');
+    expect(review.approval).toMatchObject({ author: 'Designer', fingerprint: expect.any(String) });
+    const read = await client.callTool({
+      name: 'ograf_get_project',
+      arguments: { sessionId, include: ['review'], tracks: 'none' },
+    });
+    const projected = (
+      read.structuredContent as {
+        project: { review: { versions: Array<Record<string, unknown>> } };
+      }
+    ).project.review;
+    expect(projected.versions[0]).not.toHaveProperty('snapshot');
+    const reopen = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: 1,
+        operations: [
+          { type: 'set_review_comment_resolved', commentId: 'comment-1', resolved: false },
+          { type: 'set_review_approval', author: null },
+        ],
+      },
+    });
+    expect(reopen.isError, JSON.stringify(reopen.content)).not.toBe(true);
+    expect(session.snapshot().project.review!.comments[0]!.resolved).toBe(false);
+    expect(session.snapshot().project.review!.approval).toBeUndefined();
+    const before = session.snapshot();
+    const invalid = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: 2,
+        operations: [{ type: 'set_review_comment_resolved', commentId: 'missing', resolved: true }],
+      },
+    });
+    expect(invalid.isError).toBe(true);
+    expect(session.snapshot()).toEqual(before);
+  });
+  it('executes the documented broadcast examples without validation or design-QA issues', async () => {
+    const guide = await readFile(
+      new URL('../../../skills/ograf-authoring/references/broadcast-recipes.md', import.meta.url),
+      'utf8',
+    );
+    const examples = guide.split('<!-- Tested authoring examples -->')[1]!;
+    const recipes = examples
+      .split(/^### /m)
+      .slice(1)
+      .map((section) => ({
+        name: section.split('\n')[0]!.trim(),
+        batches: [...section.matchAll(/```json\r?\n([\s\S]*?)\r?\n```/g)].map((match) => match[1]!),
+      }));
+    expect(recipes.map((recipe) => recipe.name)).toEqual([
+      'Premium lower third',
+      'Breaking strap',
+      'Live scoreboard',
+    ]);
+    for (const [index, recipe] of recipes.entries()) {
+      const sessionId = `skill-broadcast-recipe-${index}`;
+      createPromptedFixture(sessionId);
+      let revision = 0;
+      for (const batch of recipe.batches) {
+        const composition = host.workspace.get(sessionId).snapshot().project.compositions[0]!;
+        const operations = JSON.parse(
+          batch.replace(/<field id: ([^>]+)>/g, (_, key: string) => {
+            const field = composition.dataFields.find((candidate) => candidate.key === key);
+            if (!field) throw new Error(`${recipe.name}: missing field ${key}`);
+            return field.id;
+          }),
+        );
+        const applied = await client.callTool({
+          name: 'ograf_apply_operations',
+          arguments: { sessionId, expectedRevision: revision, operations },
+        });
+        expect(applied.isError, `${recipe.name}: ${JSON.stringify(applied.content)}`).not.toBe(
+          true,
+        );
+        revision++;
+      }
+      const validation = await client.callTool({
+        name: 'ograf_validate_project',
+        arguments: { sessionId, broadcastLint: true, detail: 'summary' },
+      });
+      expect(
+        (validation.structuredContent as { validation: unknown }).validation,
+        recipe.name,
+      ).toEqual({ valid: true, errors: [], warnings: [] });
+      const review = await client.callTool({
+        name: 'ograf_review_design',
+        arguments: { sessionId },
+      });
+      expect((review.structuredContent as { findings: unknown[] }).findings, recipe.name).toEqual(
+        [],
+      );
+    }
+  });
+  it('stores and validates authoring-only test rundowns through MCP', async () => {
+    const sessionId = 'mcp-test-rundown';
+    const session = createPromptedFixture(sessionId);
+    session.apply({
+      expectedRevision: 0,
+      operations: [
+        {
+          type: 'add_data_field',
+          id: 'headline-id',
+          key: 'headline',
+          fieldType: 'text',
+          defaultValue: 'Headline',
+        },
+      ],
+    });
+    const rows = [{ id: 'row-1', values: { 'headline-id': 'Alice' } }];
+    const result = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: 1,
+        operations: [{ type: 'set_test_rundowns', rundowns: [{ id: 'r1', name: 'Guests', rows }] }],
+      },
+    });
+    expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+    expect(session.snapshot().project.compositions[0]!.testRundowns).toEqual([
+      { id: 'r1', name: 'Guests', rows },
+    ]);
+    const before = session.snapshot();
+    const invalid = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: 2,
+        operations: [
+          {
+            type: 'set_test_rundowns',
+            rundowns: [{ id: 'r1', name: 'Guests', rows: [...rows, ...rows] }],
+          },
+        ],
+      },
+    });
+    expect(invalid.isError).toBe(true);
+    expect(session.snapshot()).toEqual(before);
+  });
+  it('resolves recipe-created layer and field selectors in the same atomic batch', async () => {
+    const sessionId = 'mcp-recipe-same-batch';
+    const session = createPromptedFixture(sessionId);
+    const operations = [
+      { type: 'create_lower_third', name: 'Election', fieldKeys: { headline: 'electionTitle' } },
+      {
+        type: 'update_element',
+        layerName: 'Election · Headline',
+        patch: { content: 'LIVE RESULT' },
+      },
+      { type: 'update_data_field', fieldKey: 'electionTitle', defaultValue: 'LIVE RESULT' },
+      {
+        type: 'set_layer_bindings',
+        layerName: 'Election · Headline',
+        bindings: [{ fieldKey: 'electionTitle', targetProperty: 'content' }],
+      },
+      {
+        type: 'set_layer_semantics',
+        layerName: 'Election · Panel',
+        patch: { description: 'Election background' },
+      },
+    ];
+    const applied = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: { sessionId, expectedRevision: 0, operations },
+    });
+    expect(applied.isError, JSON.stringify(applied.content)).not.toBe(true);
+    const composition = session.snapshot().project.compositions[0]!;
+    const headline = composition.layers.find((layer) => layer.name === 'Election · Headline')!;
+    const field = composition.dataFields.find((item) => item.key === 'electionTitle')!;
+    expect(headline.element).toMatchObject({ type: 'text', content: 'LIVE RESULT' });
+    expect(field.defaultValue).toBe('LIVE RESULT');
+    expect(headline.bindings).toContainEqual(
+      expect.objectContaining({ fieldId: field.id, targetProperty: 'content' }),
+    );
+    expect(
+      composition.layers.find((layer) => layer.name === 'Election · Panel')!.semantics.description,
+    ).toBe('Election background');
+    expect(session.revision).toBe(1);
+    const before = session.snapshot();
+    const rejected = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: 1,
+        operations: [
+          { type: 'create_bug', name: 'Breaking' },
+          { type: 'update_element', layerName: 'not a layer', patch: { content: 'bad' } },
+        ],
+      },
+    });
+    expect(rejected.isError).toBe(true);
+    expect(session.snapshot()).toEqual(before);
+  });
+  it.each([
+    ['create_bug', 'Panel'],
+    ['create_ticker', 'Native ticker'],
+    ['create_scoreboard', 'Home Score'],
+    ['create_clock', 'Time'],
+    ['create_countdown', 'Timer'],
+  ])('resolves an object created by %s during the same batch', async (type, part) => {
+    const sessionId = `mcp-batch-${type}`;
+    const session = createPromptedFixture(sessionId);
+    const operations = [
+      { type, name: 'Demo' },
+      {
+        type: 'set_layer_semantics',
+        layerName: `Demo · ${part}`,
+        patch: { description: 'Selected inside recipe' },
+      },
+    ];
+    const result = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: { sessionId, expectedRevision: 0, operations },
+    });
+    expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+    expect(
+      session
+        .snapshot()
+        .project.compositions[0]!.layers.find((layer) => layer.name === `Demo · ${part}`)?.semantics
+        .description,
+    ).toBe('Selected inside recipe');
+  });
+  it('keeps separate recipe identities stable when a batch contains component recipes and later selectors', async () => {
+    const sessionId = 'mcp-batch-components';
+    const session = createPromptedFixture(sessionId);
+    const result = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: 0,
+        operations: [
+          { type: 'create_lower_third', name: 'One', asComponent: true, stylePack: 'news' },
+          { type: 'create_lower_third', name: 'Two', asComponent: true },
+          {
+            type: 'set_layer_semantics',
+            layerName: 'One · Panel',
+            patch: { description: 'First' },
+          },
+          {
+            type: 'set_layer_semantics',
+            layerName: 'Two · Panel',
+            patch: { description: 'Second' },
+          },
+        ],
+      },
+    });
+    expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+    const composition = session.snapshot().project.compositions[0]!;
+    expect(
+      composition.layers.find((layer) => layer.name === 'One · Panel')?.semantics.description,
+    ).toBe('First');
+    expect(
+      composition.layers.find((layer) => layer.name === 'Two · Panel')?.semantics.description,
+    ).toBe('Second');
+    expect(new Set(composition.layers.map((layer) => layer.id)).size).toBe(
+      composition.layers.length,
+    );
+  });
+  it('resolves repeater-created layer names in the same batch', async () => {
+    const sessionId = 'mcp-batch-repeater';
+    const session = createPromptedFixture(sessionId);
+    session.apply({
+      expectedRevision: 0,
+      operations: [{ type: 'add_layer', kind: 'rectangle', name: 'Seed', id: 'seed' }],
+    });
+    const result = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: 1,
+        operations: [
+          { type: 'create_repeater', layerIds: ['seed'], items: [{}, {}] },
+          {
+            type: 'set_layer_semantics',
+            layerName: 'Item 2 — Seed',
+            patch: { description: 'Second copy' },
+          },
+        ],
+      },
+    });
+    expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+    expect(
+      session
+        .snapshot()
+        .project.compositions[0]!.layers.find((layer) => layer.name === 'Item 2 — Seed')?.semantics
+        .description,
+    ).toBe('Second copy');
+  });
+  it('bakes and clears Animate In motion through MCP without a runtime-only preset', async () => {
+    const sessionId = 'mcp-layer-motion';
+    createPromptedFixture(sessionId);
+    const applied = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: 0,
+        operations: [
+          { type: 'add_layer', kind: 'rectangle', name: 'Moving panel' },
+          {
+            type: 'set_layer_motion',
+            layerName: 'Moving panel',
+            side: 'in',
+            spec: { style: 'fade', durationFrames: 8, easing: 'cubic-out' },
+          },
+        ],
+      },
+    });
+    expect(applied.isError, JSON.stringify(applied.content)).not.toBe(true);
+    const composition = host.workspace.get(sessionId).snapshot().project.compositions[0]!;
+    const layer = composition.layers[0]!;
+    expect(layer.motion?.in).toMatchObject({ style: 'fade', durationFrames: 8 });
+    expect(getLayerPropertyValueAtFrame(layer, 'opacity', 0)).toBe(0);
+
+    const cleared = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: 1,
+        operations: [
+          { type: 'set_layer_motion', layerName: 'Moving panel', side: 'in', spec: null },
+        ],
+      },
+    });
+    expect(cleared.isError, JSON.stringify(cleared.content)).not.toBe(true);
+    const settled = host.workspace.get(sessionId).snapshot().project.compositions[0]!.layers[0]!;
+    expect(settled.motion?.in).toBeNull();
+    expect(getLayerPropertyValueAtFrame(settled, 'opacity', 0)).toBe(1);
+
+    const tooLong = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: 2,
+        operations: [
+          {
+            type: 'set_layer_motion',
+            layerName: 'Moving panel',
+            side: 'in',
+            spec: { style: 'fade', durationFrames: 1000 },
+          },
+        ],
+      },
+    });
+    expect(tooLong.isError).toBe(true);
+    expect(host.workspace.get(sessionId).revision).toBe(2);
+
+    const wiped = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: 2,
+        operations: [
+          {
+            type: 'set_layer_motion',
+            layerName: 'Moving panel',
+            side: 'in',
+            spec: { style: 'wipe', direction: 'center', durationFrames: 6, offsetFrames: 2 },
+          },
+        ],
+      },
+    });
+    expect(wiped.isError, JSON.stringify(wiped.content)).not.toBe(true);
+    const revealed = host.workspace.get(sessionId).snapshot().project.compositions[0]!.layers[0]!;
+    expect(revealed.motion?.in).toMatchObject({ style: 'wipe', offsetFrames: 2 });
+    expect(getLayerPropertyValueAtFrame(revealed, 'clipLeft', 0)).toBe(0.5);
+
+    for (const spec of [
+      { style: 'swirl', durationFrames: 6 },
+      { style: 'spin', direction: 'up', durationFrames: 6 },
+    ]) {
+      const rejected = await client.callTool({
+        name: 'ograf_apply_operations',
+        arguments: {
+          sessionId,
+          expectedRevision: 3,
+          operations: [{ type: 'set_layer_motion', layerName: 'Moving panel', side: 'in', spec }],
+        },
+      });
+      expect(rejected.isError).toBe(true);
+    }
+    expect(host.workspace.get(sessionId).revision).toBe(3);
+  });
+  it('authors a pointer rule without a Data field through the advertised MCP contract', async () => {
+    const sessionId = 'pointer-visual-rule';
+    createPromptedFixture(sessionId);
+    const capabilities = await client.callTool({
+      name: 'ograf_get_capabilities',
+      arguments: { sections: ['bindings'] },
+    });
+    expect(capabilities.structuredContent).toMatchObject({
+      bindings: { visualRules: { triggers: expect.arrayContaining(['click', 'pointer-enter']) } },
+    });
+
+    const applied = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: 0,
+        operations: [
+          { type: 'add_layer', kind: 'rectangle', name: 'Button' },
+          {
+            type: 'set_layer_visual_rules',
+            layerName: 'Button',
+            rules: [
+              {
+                id: 'button-click',
+                name: 'Highlight on click',
+                enabled: true,
+                trigger: 'click',
+                actions: [{ type: 'property', targetProperty: 'fill', value: '#2680ff' }],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect(applied.isError, JSON.stringify(applied.content)).not.toBe(true);
+    const composition = host.workspace.get(sessionId).snapshot().project.compositions[0]!;
+    expect(composition.dataFields).toHaveLength(0);
+    expect(composition.layers[0]!.visualRules[0]).toMatchObject({
+      id: 'button-click',
+      trigger: 'click',
+      fieldId: '',
+      sourcePath: [],
+      operator: 'equals',
+    });
+
+    const invalid = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: 1,
+        operations: [
+          {
+            type: 'set_layer_visual_rules',
+            layerName: 'Button',
+            rules: [
+              {
+                id: 'invalid-data-rule',
+                name: 'Missing field',
+                enabled: true,
+                trigger: 'data',
+                actions: [{ type: 'visibility', visible: true }],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect(invalid.isError).toBe(true);
+    expect(host.workspace.get(sessionId).revision).toBe(1);
+  });
   it('authors the advertised visual pattern presets through their documented patch contract', async () => {
     const result = await client.callTool({
       name: 'ograf_get_capabilities',
@@ -44,7 +1031,7 @@ describe('OGraf MCP authoring host', () => {
     ]);
     for (const preset of capabilities.tiling.presets.entries) {
       const sessionId = `advertised-pattern-${preset.id}`;
-      host.workspace.create(sessionId);
+      createPromptedFixture(sessionId);
       const applied = await client.callTool({
         name: 'ograf_apply_operations',
         arguments: {
@@ -76,7 +1063,7 @@ describe('OGraf MCP authoring host', () => {
       JSON.parse(match[1]!),
     );
     const sessionId = 'skill-shader-loop-example';
-    host.workspace.create(sessionId);
+    createPromptedFixture(sessionId);
     const capabilities = await client.callTool({
       name: 'ograf_get_capabilities',
       arguments: { sections: ['shaders'] },
@@ -126,7 +1113,7 @@ describe('OGraf MCP authoring host', () => {
       }
     ).composableEffects.shaderEffect.example;
     const sessionId = 'shader-effect-capability-example';
-    host.workspace.create(sessionId);
+    createPromptedFixture(sessionId);
     const result = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -171,7 +1158,7 @@ describe('OGraf MCP authoring host', () => {
   });
   it('applies and edits pack colors through existing GDD bindings and restores their defaults', async () => {
     const sessionId = 'pack-colors-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const session = host.workspace.get(sessionId);
     const apply = (operations: unknown[]) =>
       client.callTool({
@@ -215,7 +1202,7 @@ describe('OGraf MCP authoring host', () => {
   });
   it('exposes shared lighting, samples its clock and rejects broken links atomically', async () => {
     const sessionId = 'shared-lighting-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const session = host.workspace.get(sessionId);
     const apply = (operations: unknown[]) =>
       client.callTool({
@@ -299,7 +1286,7 @@ describe('OGraf MCP authoring host', () => {
   });
   it('authors ordered effect instances with stable animation paths and atomic failures', async () => {
     const sessionId = 'effect-stack-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const session = host.workspace.get(sessionId);
     const created = await client.callTool({
       name: 'ograf_apply_operations',
@@ -388,9 +1375,157 @@ describe('OGraf MCP authoring host', () => {
     expect(invalid.isError).toBe(true);
     expect(session.revision).toBe(revision);
   });
+  it('edits, reads and moves nested layer groups atomically over MCP', async () => {
+    const sessionId = 'layer-group-hierarchy';
+    await createProjectViaMcp(sessionId);
+    const session = host.workspace.get(sessionId);
+    const run = (operations: unknown[], mode = 'apply') =>
+      client.callTool({
+        name: 'ograf_apply_operations',
+        arguments: { sessionId, expectedRevision: session.revision, operations, mode },
+      });
+    const make = await run(
+      ['Home', 'Away', 'TV', 'Score'].map((name) => ({
+        type: 'add_layer',
+        kind: 'rectangle',
+        name,
+      })),
+    );
+    expect(make.isError).not.toBe(true);
+    const layerIds = session.snapshot().project.compositions[0]!.layers.map((layer) => layer.id);
+    const create = async (name: string, ids: string[]) => {
+      const result = await run([{ type: 'group_layers', layerIds: ids, name }]);
+      expect(result.isError).not.toBe(true);
+      return (result.structuredContent as { results: { id: string }[] }).results[0]!.id;
+    };
+    const child = await create('Teams', layerIds.slice(0, 2));
+    const row = await create('Match', layerIds);
+    const edit = {
+      type: 'update_layer_group',
+      groupId: child,
+      patch: { name: 'Clubs', color: '#2a3854', collapsed: true, visible: false, locked: true },
+    };
+    const before = session.revision;
+    expect((await run([edit], 'dry-run')).isError).not.toBe(true);
+    expect(session.revision).toBe(before);
+    expect((await run([edit])).isError).not.toBe(true);
+    const groups = expect.arrayContaining([
+      expect.objectContaining({
+        id: row,
+        name: 'Match',
+        parentGroupId: null,
+        layerIds: layerIds.slice(2),
+      }),
+      expect.objectContaining({
+        id: child,
+        name: 'Clubs',
+        color: '#2a3854',
+        collapsed: true,
+        parentGroupId: row,
+        layerIds: layerIds.slice(0, 2),
+      }),
+    ]);
+    const scene = await client.callTool({ name: 'ograf_inspect_scene', arguments: { sessionId } });
+    expect(scene.structuredContent).toMatchObject({ compositions: [{ layerGroups: groups }] });
+    const read = await client.callTool({
+      name: 'ograf_get_project',
+      arguments: { sessionId, include: ['layers'] },
+    });
+    expect(read.structuredContent).toMatchObject({
+      project: { compositions: [{ layerGroups: groups }] },
+    });
+    const move = { type: 'move_layer_items', items: [{ groupId: child }], move: 'out' };
+    const unlock = { ...edit, patch: { locked: false, visible: true } };
+    expect((await run([move])).isError).toBe(true);
+    expect(
+      (
+        await run([
+          unlock,
+          { ...move, items: [{ groupId: row }], move: 'inside', target: { groupId: child } },
+        ])
+      ).isError,
+    ).toBe(true);
+    expect(session.revision).toBe(before + 1);
+    expect((await run([unlock, move])).isError).not.toBe(true);
+    const comp = session.snapshot().project.compositions[0]!;
+    expect(comp.layout.layerGroups?.find((group) => group.id === child)?.parentGroupId).toBeNull();
+    expect(comp.layers.map((layer) => layer.id)).toEqual(layerIds);
+    expect(comp.layers.every((layer) => !layer.isLocked && layer.isVisible)).toBe(true);
+    expect((await run([{ type: 'ungroup_layers', groupId: child }])).isError).not.toBe(true);
+    expect(
+      session
+        .snapshot()
+        .project.compositions[0]!.layers.slice(0, 2)
+        .map((layer) => layer.groupId),
+    ).toEqual([null, null]);
+  });
+
+  it('materializes synchronized effects across a persistent canvas group', async () => {
+    const sessionId = 'group-effect-stack-test';
+    await createProjectViaMcp(sessionId);
+    const session = host.workspace.get(sessionId);
+    const grouped = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: 0,
+        operations: [
+          { type: 'add_layer', kind: 'rectangle', name: 'Plate' },
+          { type: 'add_layer', kind: 'text', name: 'Label' },
+          { type: 'group_layers', layerIds: [] },
+        ],
+      },
+    });
+    expect(grouped.isError).toBe(true);
+    const created = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: 0,
+        operations: [
+          { type: 'add_layer', kind: 'rectangle', name: 'Plate' },
+          { type: 'add_layer', kind: 'text', name: 'Label' },
+        ],
+      },
+    });
+    expect(created.isError).not.toBe(true);
+    const layerIds = session.snapshot().project.compositions[0]!.layers.map((layer) => layer.id);
+    const groupResult = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: session.revision,
+        operations: [{ type: 'group_layers', layerIds }],
+      },
+    });
+    const groupId = (
+      groupResult.structuredContent as { results: Array<{ type: string; id?: string }> }
+    ).results.find((result) => result.type === 'group_layers')!.id!;
+    const effectResult = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: session.revision,
+        operations: [
+          {
+            type: 'add_effect',
+            groupId,
+            effectType: 'glow',
+            patch: { enabled: true, params: { radius: 16 } },
+          },
+        ],
+      },
+    });
+    expect(effectResult.isError).not.toBe(true);
+    const layers = session.snapshot().project.compositions[0]!.layers,
+      effectIds = layers.map(
+        (layer) => getEffectStack(layer.effects).find((effect) => effect.type === 'glow')!.id,
+      );
+    expect(new Set(effectIds).size).toBe(1);
+  });
   it('creates and edits a shared pattern by name and samples generated row motion', async () => {
     const sessionId = 'procedural-pattern-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const session = host.workspace.get(sessionId);
     const created = await client.callTool({
       name: 'ograf_apply_operations',
@@ -444,7 +1579,7 @@ describe('OGraf MCP authoring host', () => {
 
   it('links Brand Kit colors to gradient stops and shadows without flattening paint', async () => {
     const sessionId = 'gradient-brand-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const session = host.workspace.get(sessionId);
     const result = await client.callTool({
       name: 'ograf_apply_operations',
@@ -546,7 +1681,7 @@ describe('OGraf MCP authoring host', () => {
 
   it('authors gradient paths and named mask sources atomically and exposes mask relationships', async () => {
     const sessionId = 'named-mask-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const session = host.workspace.get(sessionId);
     const result = await client.callTool({
       name: 'ograf_apply_operations',
@@ -644,40 +1779,44 @@ describe('OGraf MCP authoring host', () => {
 
   it('advertises the safe authoring and certification surface', async () => {
     const tools = await client.listTools();
-    expect(tools.tools.map((tool) => tool.name)).toEqual(
-      expect.arrayContaining([
-        'ograf_get_project',
-        'ograf_apply_operations',
-        'ograf_render_frame',
-        'ograf_capture',
-        'ograf_render_strip',
-        'ograf_query_scene',
-        'ograf_review_design',
-        'ograf_import_asset',
-        'ograf_import_svg_bundle',
-        'ograf_measure_text',
-        'ograf_sample_tracks',
-        'ograf_get_changes',
-        'ograf_reset_project',
-        'ograf_delete_session',
-        'ograf_certify_project',
-        'ograf_save_project',
-        'ograf_export_package',
-      ]),
-    );
+    expect(tools.tools.map((tool) => tool.name)).toEqual([
+      'ograf_get_capabilities',
+      'ograf_get_project',
+      'ograf_inspect_scene',
+      'ograf_sample_tracks',
+      'ograf_capture',
+      'ograf_apply_operations',
+      'ograf_validate_project',
+      'ograf_create_project',
+      'ograf_delete_session',
+      'ograf_open_project',
+      'ograf_import_asset',
+      'ograf_undo',
+      'ograf_certify_project',
+      'ograf_save_project',
+      'ograf_export_package',
+      'ograf_export_video',
+      'ograf_get_template_set',
+      'ograf_update_template_set',
+      'ograf_review_template_transfer',
+      'ograf_commit_template_transfer',
+      'ograf_get_playout',
+      'ograf_control_playout',
+      'ograf_read_result_page',
+    ]);
     expect(tools.tools.map((tool) => tool.name)).not.toContain('ograf_preview_operations');
     expect(tools.tools.map((tool) => tool.name)).not.toContain('ograf_propose_operations');
-    expect(
-      JSON.stringify(
-        tools.tools.find((tool) => tool.name === 'ograf_apply_operations')?.inputSchema,
-      ),
-    ).toContain('iChannel0=input');
+    const operations = JSON.stringify(
+      tools.tools.find((tool) => tool.name === 'ograf_apply_operations')?.inputSchema,
+    );
+    expect(operations).toContain('iChannel0=input');
+    expect(operations).toContain('imageLookup');
   });
 
-  it('renders a bounded fourteen-tool in-app surface from the same canonical records', () => {
+  it('renders a bounded thirteen-tool in-app surface from the same canonical records', () => {
     const records = createOGrafToolRecords(host.workspace, host.bridge);
     const inApp = filterInAppToolRecords(records);
-    expect(inApp).toHaveLength(14);
+    expect(inApp).toHaveLength(13);
     expect(inApp.map((tool) => tool.name)).not.toEqual(
       expect.arrayContaining([
         'ograf_certify_project',
@@ -685,12 +1824,36 @@ describe('OGraf MCP authoring host', () => {
         'ograf_export_package',
       ]),
     );
-    expect(providerToolWireBytes(records)).toBeLessThanOrEqual(65_000);
+    expect(providerToolWireBytes(records)).toBeLessThanOrEqual(68_500);
+  });
+
+  it('requires and preserves the original user prompt when creating a template through MCP', async () => {
+    const sessionId = 'mcp-create-original-prompt';
+    for (const arguments_ of [{ sessionId }, { sessionId, originalPrompt: ' \n ' }]) {
+      const rejected = await client.callTool({
+        name: 'ograf_create_project',
+        arguments: arguments_,
+      });
+      expect(rejected.isError).toBe(true);
+      expect(host.workspace.sessions.has(sessionId)).toBe(false);
+    }
+
+    const originalPrompt = 'Create a navy lower third.\nUse our supplied logo.  ';
+    const created = await client.callTool({
+      name: 'ograf_create_project',
+      arguments: { sessionId, originalPrompt },
+    });
+    expect(created.isError).not.toBe(true);
+    const authoringPrompts = [{ id: expect.any(String), text: originalPrompt }];
+    expect(created.structuredContent).toMatchObject({ revision: 0, project: { authoringPrompts } });
+    expect(host.workspace.get(sessionId).snapshot().project.authoringPrompts).toEqual(
+      authoringPrompts,
+    );
   });
 
   it('explicitly deletes temporary sessions without allowing live-editor deletion', async () => {
     const sessionId = 'temporary-cleanup-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const deleted = await client.callTool({
       name: 'ograf_delete_session',
       arguments: { sessionId, confirm: true },
@@ -736,13 +1899,31 @@ describe('OGraf MCP authoring host', () => {
         text: {
           textAlign: { values: ['left', 'center', 'right'] },
           autoFit: {
-            values: ['auto-size', 'shrink-to-fit', 'fit-to-width', 'squeeze', 'fixed'],
+            values: ['horizontal-fit', 'auto-size', 'shrink-to-fit', 'fit-to-width'],
+            labels: ['Horizontal Fit', 'Auto Size Box', 'Shrink to Fit', 'Fit to Width'],
+            default: 'horizontal-fit',
+            legacyValues: ['fixed', 'squeeze'],
+          },
+          textSizing: {
+            properties: {
+              maxWidth: expect.stringContaining('Maximum Text Width'),
+              minScaleX: expect.stringContaining('unset'),
+            },
           },
           strokeColor: { default: 'transparent' },
           strokeWidth: { default: 0, minimum: 0, animatable: true },
         },
         image: { src: { default: null } },
-        path: { viewBoxWidth: { default: 100 } },
+        path: {
+          viewBoxWidth: { default: 100 },
+          strokeWidth: {
+            type: 'number',
+            minimum: 0,
+            units: 'px',
+            animatable: true,
+            interpolated: true,
+          },
+        },
         'image-sequence': { fps: { default: 12 }, loop: { default: true } },
         lottie: {
           animationData: { default: null },
@@ -768,15 +1949,12 @@ describe('OGraf MCP authoring host', () => {
         layerBlending: expect.any(String),
       },
       semanticAuthoring: {
-        operations: expect.arrayContaining([
-          'set_layer_semantics',
-          'create_lower_third',
-          'create_bug',
-          'create_ticker',
-          'create_scoreboard',
-          'create_clock',
-          'create_repeater',
-        ]),
+        operations: ['update_layer semantics', 'create_recipe', 'create_repeater'],
+        recipes: expect.objectContaining({
+          kinds: expect.stringContaining(
+            'lower-third | bug | ticker | scoreboard | clock | countdown',
+          ),
+        }),
         roles: expect.arrayContaining(['headline', 'container', 'logo']),
         motionPresets: ['wipe-reveal', 'stagger-cascade', 'directional-slide'],
       },
@@ -795,12 +1973,12 @@ describe('OGraf MCP authoring host', () => {
         ]),
       },
       aiReview: {
-        query: 'ograf_query_scene',
+        query: 'ograf_inspect_scene mode=query',
         visualDryRun: 'ograf_apply_operations mode=preview',
         humanProposal: 'ograf_apply_operations mode=propose',
       },
       loopAnimation: {
-        operations: ['set_layer_loop', 'set_loop_property_track', 'remove_layer_loop'],
+        operations: ['set_layer_loop', 'set_loop_property_track', 'set_layer_loop remove=true'],
         activations: ['lifecycle', 'step'],
       },
       bindings: {
@@ -859,7 +2037,7 @@ describe('OGraf MCP authoring host', () => {
 
   it('exposes editable path geometry and rejects unknown point-edit parameters', async () => {
     const sessionId = 'editable-path-mcp';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const created = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -916,7 +2094,7 @@ describe('OGraf MCP authoring host', () => {
 
   it('authors and inspects a shader through canonical MCP operations', async () => {
     const sessionId = 'shader-inspection-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const created = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -988,7 +2166,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
 
   it('derives Lottie compatibility details during scene inspection', async () => {
     const sessionId = 'lottie-inspection-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const result = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -1044,7 +2222,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
 
   it('applies style packs and returns complete semantic recipe mappings', async () => {
     const sessionId = 'style-pack-recipe-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const result = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -1089,7 +2267,12 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
       .get(sessionId)
       .snapshot()
       .project.compositions[0]!.layers.find((layer) => layer.semantics.role === 'ticker');
-    expect(ticker?.loop?.tracks.x).toHaveLength(2);
+    expect(ticker?.element).toMatchObject({
+      type: 'ticker',
+      direction: 'left',
+      gap: 48,
+      updatePolicy: 'next-appearance',
+    });
   });
 
   it('projects only requested capability sections while retaining compact protocol metadata', async () => {
@@ -1102,12 +2285,17 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
       'protocolVersion',
       'defaultSessionId',
       'easingPresets',
+      'layerMotion',
       'bindings',
     ]);
     expect(result.structuredContent).toMatchObject({
       protocolVersion: 1,
       defaultSessionId: 'editor',
       easingPresets: expect.arrayContaining(['linear', 'cubic-in', 'cubic-out']),
+      layerMotion: {
+        operation: 'set_layer_motion',
+        styles: ['fade', 'slide', 'fly', 'focus', 'wipe', 'scale', 'pop', 'grow', 'spin', 'drop'],
+      },
       bindings: { fieldTypes: expect.arrayContaining(['text', 'object', 'array']) },
     });
     expect(result.structuredContent).not.toHaveProperty('elementSchemas');
@@ -1116,7 +2304,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
 
   it('applies and returns deterministic design QA when browser capture is unavailable', async () => {
     const sessionId = 'apply-review-browser-free-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const result = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -1184,7 +2372,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
     await new Promise((resolve) => setTimeout(resolve, 50));
 
     const sessionId = 'apply-review-capture-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const captured = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -1205,10 +2393,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
 
     failCapture = true;
     const failedSessionId = 'apply-review-failed-capture-test';
-    await client.callTool({
-      name: 'ograf_create_project',
-      arguments: { sessionId: failedSessionId },
-    });
+    await createProjectViaMcp(failedSessionId);
     const degraded = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -1231,7 +2416,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
 
   it('creates a semantic lower third and exposes its intent through inspection', async () => {
     const sessionId = 'semantic-lower-third-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const applied = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -1271,6 +2456,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
     ).compositions[0]!.layers;
     expect(layers.map((layer) => layer.semantics.role)).toEqual([
       'container',
+      'decorative',
       'accent',
       'headline',
       'subheadline',
@@ -1297,7 +2483,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
 
   it('authors enriched GDD field metadata through the typed MCP operation schema', async () => {
     const sessionId = 'gdd-field-mcp-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const applied = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -1354,7 +2540,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
 
   it('authors recursive GDD data and a deterministic runtime collection by selectors', async () => {
     const sessionId = 'runtime-collection-mcp-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const applied = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -1457,7 +2643,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
 
   it('authors and inspects static composition-local blend modes', async () => {
     const sessionId = 'blend-mode-mcp-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const applied = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -1477,7 +2663,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
 
   it('authors and inspects local multi-property loops through MCP', async () => {
     const sessionId = 'local-loop-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const applied = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -1564,7 +2750,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
 
   it('imports workspace assets and portable SVG companion bundles atomically', async () => {
     const sessionId = 'workspace-import-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const asset = await client.callTool({
       name: 'ograf_import_asset',
       arguments: {
@@ -1573,7 +2759,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
         path: 'fixtures/mcp-import/note.txt',
       },
     });
-    expect(asset.isError).not.toBe(true);
+    expect(asset.isError, JSON.stringify(asset.content)).not.toBe(true);
     expect(asset.structuredContent).toMatchObject({
       revision: 1,
       assets: [{ mimeType: 'text/plain' }],
@@ -1587,7 +2773,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
         paths: ['fixtures/mcp-import/lower.svg', 'fixtures/mcp-import/lower.css'],
       },
     });
-    expect(bundle.isError).not.toBe(true);
+    expect(bundle.isError, JSON.stringify(bundle.content)).not.toBe(true);
     expect(bundle.structuredContent).toMatchObject({
       revision: 2,
       svgAsset: { mimeType: 'image/svg+xml' },
@@ -1602,10 +2788,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
 
   it('preserves full project reads and supports animated-only projections', async () => {
     const sessionId = 'project-filter-test';
-    await client.callTool({
-      name: 'ograf_create_project',
-      arguments: { sessionId, name: 'Project filter test' },
-    });
+    await createProjectViaMcp(sessionId, 'Project filter test');
     const createdRevision = host.workspace.get(sessionId).revision;
     await client.callTool({
       name: 'ograf_apply_operations',
@@ -1689,7 +2872,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
 
   it('supports asset creation plus exact layer-name, field-key, and wildcard selectors', async () => {
     const sessionId = 'selector-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const created = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -1752,7 +2935,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
 
   it('resolves layers and fields created earlier in the same atomic batch', async () => {
     const sessionId = 'same-batch-selector-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const applied = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -1839,7 +3022,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
 
   it('sets multiple independent bindings on one layer with field-key selectors', async () => {
     const sessionId = 'multiple-binding-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const applied = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -1871,7 +3054,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
 
   it('matches structural editor actions for lifecycle, canvas groups, custom actions, and assets', async () => {
     const sessionId = 'editor-parity-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const created = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -1963,7 +3146,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
 
   it('saves and instantiates reusable components with complete generated mappings', async () => {
     const sessionId = 'component-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const created = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -2019,7 +3202,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
 
   it('duplicates a nine-layer cell with authored-key frame offsets and anchored lifecycle keys', async () => {
     const sessionId = 'duplicate-offset-acceptance-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const initialComposition = host.workspace.get(sessionId).snapshot().project.compositions[0]!;
     const built = await client.callTool({
       name: 'ograf_apply_operations',
@@ -2107,13 +3290,80 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
     expect(frames.find((frame) => frame.frame === 50)!.layers[2]!.bounds.x).toBe(500);
   });
 
+  it('creates single-line text with Horizontal Fit and preserves or explicitly replaces legacy sizing', async () => {
+    const sessionId = 'text-sizing';
+    await createProjectViaMcp(sessionId);
+    const session = host.workspace.get(sessionId);
+    const apply = (operations: unknown[]) =>
+      client.callTool({
+        name: 'ograf_apply_operations',
+        arguments: { sessionId, expectedRevision: session.revision, operations },
+      });
+    const layers = () => session.snapshot().project.compositions[0]!.layers;
+    const sizing = { maxWidth: 280, paddingLeft: 30, paddingRight: 30, minScaleX: 0.8 };
+    const result = await apply([
+      {
+        type: 'add_layer',
+        kind: 'text',
+        name: 'Score',
+        element: { content: 'OSLO', textSizing: sizing },
+      },
+      { type: 'add_layer', kind: 'text', name: 'Multiline', element: { content: 'First\nSecond' } },
+      {
+        type: 'add_layer',
+        kind: 'text',
+        name: 'Archive',
+        element: { autoFit: 'fixed', overflowPolicy: 'ellipsis' },
+      },
+      {
+        type: 'add_modifier',
+        layerName: 'Archive',
+        modifierType: 'max-text-width',
+        params: { mode: 'shrink', maxWidth: 270, minFontSize: 18, anchor: 'center' },
+      },
+    ]);
+    expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+    expect(layers()[0]!.element).toMatchObject({ autoFit: 'horizontal-fit', textSizing: sizing });
+    expect(layers()[1]!.element).toMatchObject({ autoFit: 'auto-size' });
+    const edit = (layerName: string, patch: Record<string, unknown>) =>
+      apply([{ type: 'update_element', layerName, patch }]);
+    await edit('Archive', { content: 'New name' });
+    expect(layers()[2]).toMatchObject({
+      element: { autoFit: 'fixed', overflowPolicy: 'ellipsis' },
+      modifiers: [{ enabled: true }],
+    });
+    const revision = session.revision;
+    for (const bad of [
+      { maxWidth: -1 },
+      { minScaleX: 1.5 },
+      { paddingRight: -5 },
+      { unexpected: true },
+    ]) {
+      expect((await edit('Score', { textSizing: bad })).isError).toBe(true);
+      expect(session.revision).toBe(revision);
+    }
+    expect((await edit('Archive', { autoFit: 'shrink-to-fit' })).isError).not.toBe(true);
+    expect(layers()[2]).toMatchObject({
+      element: {
+        autoFit: 'shrink-to-fit',
+        overflowPolicy: 'visible',
+        textSizing: { maxWidth: 270, widthOnly: true },
+      },
+      modifiers: [{ enabled: false }],
+    });
+    await edit('Score', { autoFit: 'fit-to-width' });
+    expect(layers()[0]!.element).toMatchObject({ autoFit: 'fit-to-width', textSizing: sizing });
+    await edit('Score', { textSizing: {} });
+    expect(layers()[0]!.element).not.toHaveProperty('textSizing.maxWidth');
+  });
+
   it('includes actionable authoring warnings in committed and dry-run text responses', async () => {
     for (const [suffix, dryRun] of [
       ['commit', false],
       ['dry-run', true],
     ] as const) {
       const sessionId = `warning-text-${suffix}`;
-      await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+      await createProjectViaMcp(sessionId);
       const result = await client.callTool({
         name: 'ograf_apply_operations',
         arguments: {
@@ -2141,24 +3391,43 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
   });
 
   it('applies an atomic operation with optimistic concurrency', async () => {
+    const before = host.workspace.get('editor').snapshot();
+    const layer = {
+      type: 'add_layer',
+      kind: 'text',
+      name: 'Agent title',
+      transform: { x: 67, y: 38 },
+    };
+    const rejected = await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId: 'editor',
+        expectedRevision: 0,
+        operations: [layer],
+        reason: 'This explanation is not the original prompt.',
+      },
+    });
+    expect(rejected.isError).toBe(true);
+    expect(JSON.stringify(rejected.content)).toContain(
+      'This blank template needs its original prompt',
+    );
+    expect(host.workspace.get('editor').snapshot()).toEqual(before);
+
+    const authoringPrompt = { id: 'editor-original-prompt', text: 'Build a title for the editor.' };
     const result = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
         sessionId: 'editor',
         expectedRevision: 0,
-        operations: [
-          {
-            type: 'add_layer',
-            kind: 'text',
-            name: 'Agent title',
-            transform: { x: 67, y: 38 },
-          },
-        ],
+        operations: [{ type: 'set_project_metadata', authoringPrompt }, layer],
         reason: 'MCP integration test',
       },
     });
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent).toMatchObject({ revision: 1, dryRun: false });
+    expect(host.workspace.get('editor').snapshot().project.authoringPrompts).toEqual([
+      authoringPrompt,
+    ]);
 
     const snapshot = await client.callTool({
       name: 'ograf_get_project',
@@ -2198,9 +3467,58 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
     expect(host.workspace.get('editor').revision).toBe(before);
   });
 
+  it('audits exposed data field usage without browser access or changing validity or revision', async () => {
+    const sessionId = 'data-field-usage-test';
+    await createProjectViaMcp(sessionId);
+    await client.callTool({
+      name: 'ograf_apply_operations',
+      arguments: {
+        sessionId,
+        expectedRevision: 0,
+        operations: [
+          { type: 'add_data_field', fieldType: 'color', key: 'orphan_color' },
+          { type: 'add_data_field', fieldType: 'text', key: 'headline' },
+          { type: 'add_layer', kind: 'text', name: 'Headline' },
+          {
+            type: 'set_layer_bindings',
+            layerName: 'Headline',
+            bindings: [{ fieldKey: 'headline', targetProperty: 'content' }],
+          },
+        ],
+      },
+    });
+    const before = host.workspace.get(sessionId).snapshot();
+    const defaultResult = await client.callTool({
+      name: 'ograf_validate_project',
+      arguments: { sessionId },
+    });
+    expect(defaultResult.structuredContent).not.toHaveProperty('dataFieldUsage');
+    const result = await client.callTool({
+      name: 'ograf_validate_project',
+      arguments: { sessionId, dataFieldUsage: true },
+    });
+    expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      revision: before.revision,
+      validation: { valid: true },
+      dataFieldUsage: {
+        enabled: true,
+        checked: 2,
+        reported: 1,
+        fields: [{ fieldKey: 'orphan_color', status: 'unreferenced', references: [] }],
+      },
+    });
+    const full = await client.callTool({
+      name: 'ograf_validate_project',
+      arguments: { sessionId, dataFieldUsage: true, detail: 'full' },
+    });
+    expect(full.structuredContent).toMatchObject({ dataFieldUsage: { reported: 2 } });
+    expect(host.workspace.get(sessionId).snapshot()).toEqual(before);
+  });
+
   it('exempts bleed layers independently on each safe-area axis', async () => {
     const sessionId = 'full-frame-lint-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -2249,7 +3567,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
 
   it('returns creation IDs directly and supports a follow-up mutation without a project read', async () => {
     const sessionId = 'creation-results-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const created = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -2315,7 +3633,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
 
   it('exposes timeline-only grouping as revisioned MCP operations', async () => {
     const sessionId = 'timeline-group-tool-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const created = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -2425,7 +3743,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
 
   it('checks contrast against full and partial backing at each step frame', async () => {
     const sessionId = 'contrast-backing-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const created = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -2508,7 +3826,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
 
   it('samples complementary wipe tracks without a browser and preserves a constant right edge', async () => {
     const sessionId = 'sample-tracks-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const created = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -2562,7 +3880,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
 
   it('returns projected interlace lint and generated IDs from dry run without mutation', async () => {
     const sessionId = 'dry-run-diagnostics-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const result = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -2597,7 +3915,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
 
   it('authors and samples animatable gradient-stop offsets through MCP', async () => {
     const sessionId = 'gradient-stop-animation';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     const created = await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -2665,7 +3983,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
 
   it('computes safe-area pixels and exposes revision history and undoable reset', async () => {
     const sessionId = 'safe-history-reset-test';
-    await client.callTool({ name: 'ograf_create_project', arguments: { sessionId } });
+    await createProjectViaMcp(sessionId);
     await client.callTool({
       name: 'ograf_apply_operations',
       arguments: {
@@ -2698,11 +4016,22 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
       ),
     ).toEqual(['agent']);
 
-    const reset = await client.callTool({
+    const previous = host.workspace.get(sessionId).snapshot();
+    const rejectedReset = await client.callTool({
       name: 'ograf_reset_project',
       arguments: { sessionId, expectedRevision: 1, confirm: true },
     });
-    expect((reset.structuredContent as { revision: number }).revision).toBe(2);
+    expect(rejectedReset.isError).toBe(true);
+    expect(host.workspace.get(sessionId).snapshot()).toEqual(previous);
+    const originalPrompt = 'Start over with a clean template for the final segment.';
+    const reset = await client.callTool({
+      name: 'ograf_reset_project',
+      arguments: { sessionId, expectedRevision: 1, confirm: true, originalPrompt },
+    });
+    expect(reset.structuredContent).toMatchObject({
+      revision: 2,
+      project: { authoringPrompts: [{ id: expect.any(String), text: originalPrompt }] },
+    });
     expect(host.workspace.get(sessionId).snapshot().project.compositions[0]!.layers).toHaveLength(
       0,
     );
@@ -2712,6 +4041,9 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
     });
     expect(host.workspace.get(sessionId).snapshot().project.compositions[0]!.layers[0]!.name).toBe(
       'Temporary',
+    );
+    expect(host.workspace.get(sessionId).snapshot().project.authoringPrompts).toEqual(
+      previous.project.authoringPrompts,
     );
   });
 
@@ -2877,6 +4209,139 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
     expect(JSON.stringify(result.content)).toContain('Project path must end in .ogs');
   });
 
+  it('keeps hidden aliases callable through the legacy Streamable HTTP client', async () => {
+    const { tools } = await client.listTools();
+    expect(tools.some(({ name }) => name === 'ograf_list_sessions')).toBe(false);
+    const alias = await client.callTool({ name: 'ograf_list_sessions' });
+    const canonical = await client.callTool({
+      name: 'ograf_get_capabilities',
+      arguments: { view: 'sessions' },
+    });
+    expect(alias.isError).not.toBe(true);
+    expect(alias.structuredContent).toEqual(canonical.structuredContent);
+  });
+
+  it('exposes revision-checked compact and compatible set saves over MCP', async () => {
+    const listed = await client.listTools();
+    const tool = listed.tools.find((item) => item.name === 'ograf_save_project');
+    expect(tool?.inputSchema).toMatchObject({
+      required: expect.arrayContaining(['path', 'confirm']),
+      properties: {
+        scope: { enum: ['template', 'set'] },
+        expectedRevision: { type: 'string' },
+        archiveMode: { default: 'compact', enum: ['compact', 'compatible'] },
+      },
+    });
+    const capabilities = await client.callTool({
+      name: 'ograf_get_capabilities',
+      arguments: { sections: ['templateSets'] },
+    });
+    expect(capabilities.structuredContent).toMatchObject({
+      templateSets: {
+        save: 'ograf_save_project scope=set',
+        storage: { archiveSchemaVersion: 6, compatibleArchiveSchemaVersion: 5 },
+        transitionLogic: {
+          definitionVersion: 6,
+          readableDefinitionVersions: [1, 2, 3, 4, 5, 6],
+          slotUpdateMode: {
+            minimumDefinitionVersion: 6,
+            field: 'slot.updateMode',
+            values: ['transition', 'in-place'],
+          },
+          contentAnimations: {
+            minimumDefinitionVersion: 5,
+            fields: ['recipe.incomingAnimation', 'recipe.outgoingAnimation'],
+            choices: ['template', 'builtin', 'plugin'],
+            scope: 'whole-nonshared-template-content',
+          },
+          slotAdmission: {
+            minimumDefinitionVersion: 4,
+            field: 'slot.admission',
+            fields: ['requireOnSlotIds', 'blockWhileActiveSlotIds'],
+            requireOn: 'settled-on',
+            blockingPhases: ['preparing', 'entering', 'on', 'leaving'],
+            rejectedTakeQueued: false,
+          },
+          exportStartup: {
+            defaults: 'compatible-baseline-in-stable-lane-order',
+            dependentLanes: 'off',
+            conflictingStates: 'excluded',
+            takeSuggestions: 'independent-first-valid-state',
+            playPlanning: 'whole-selection-preflight-and-resource-preparation-before-output',
+            rejectedSelection: 'status-550-with-on-air-selections-unchanged',
+          },
+          preparationCache: {
+            scope: 'realtime-pristine-dormant-template-instances-and-shared-probes',
+            maximumInstances: 4,
+            maximumEstimatedBytes: 67_108_864,
+            admission: 'unchanged-take-conditions-and-transition-timing',
+            nonRealtime: 'fresh-deterministic-replay-without-instance-cache',
+          },
+          statePresets: {
+            minimumDefinitionVersion: 4,
+            field: 'state.dataDefaults',
+            precedenceLowToHigh: [
+              'template-defaults',
+              'state-defaults',
+              'retained-state-data',
+              'explicit-data',
+            ],
+          },
+        },
+      },
+    });
+    const result = await client.callTool({
+      name: 'ograf_save_template_set',
+      arguments: {
+        expectedRevision: 'unopened-set:0',
+        path: 'fixtures/disconnected-set.ogs',
+        confirm: true,
+      },
+    });
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result.content)).toContain('live editor to be connected');
+  });
+
+  it('advertises asynchronous shader draws and explicit deterministic GPU completion', async () => {
+    const capabilities = await client.callTool({
+      name: 'ograf_get_capabilities',
+      arguments: { sections: ['shaders'] },
+    });
+    expect(capabilities.structuredContent).toMatchObject({
+      paintSchemas: {
+        shader: {
+          runtimeProfile: {
+            frameCompletion: {
+              realtime: 'asynchronous-gpu-submission-without-finish-or-per-draw-error-read',
+              deterministic:
+                'asynchronous-gpu-fence-at-content-readiness-seek-and-capture-boundaries',
+            },
+          },
+        },
+      },
+    });
+  });
+
+  it('advertises chart mark Paint support with its explicit provider feature requirement', async () => {
+    const capabilities = await client.callTool({
+      name: 'ograf_get_capabilities',
+      arguments: { sections: ['elements'] },
+    });
+    expect(capabilities.structuredContent).toMatchObject({
+      elementSchemas: {
+        chart: {
+          fill: {
+            optional: true,
+            type: 'Paint',
+            requiredFeature: 'mark-paint-v1',
+            supported: ['solid', 'linear', 'radial', 'conic', 'shader', 'media'],
+          },
+        },
+      },
+      paintSchemas: { shader: { supportedElements: expect.arrayContaining(['chart']) } },
+    });
+  });
+
   it('keeps certified save and export closed when the editor is disconnected', async () => {
     for (const [name, path] of [
       ['ograf_save_project', 'fixtures/disconnected-gate.ogs'],
@@ -2938,6 +4403,336 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
     expect(certificationCount).toBe(2);
   });
 
+  async function mockExportEditor() {
+    const port = (host.httpServer.address() as AddressInfo).port;
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/editor`);
+    testEditorSocket = socket;
+    await new Promise<void>((resolve, reject) => {
+      socket.once('open', resolve);
+      socket.once('error', reject);
+    });
+    const transparentPixel =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M/wHwAF/gL+XcJR8QAAAABJRU5ErkJggg==';
+    socket.on('message', (raw) => {
+      const message = JSON.parse(raw.toString()) as { type: string; requestId?: string };
+      if (!message.requestId) return;
+      if (message.type === 'heartbeat.request') {
+        socket.send(JSON.stringify({ type: 'heartbeat.result', requestId: message.requestId }));
+      } else if (message.type === 'capture.request') {
+        socket.send(
+          JSON.stringify({
+            type: 'capture.result',
+            requestId: message.requestId,
+            result: {
+              mimeType: 'image/png',
+              data: transparentPixel,
+              width: 1,
+              height: 1,
+              originalWidth: 1,
+              originalHeight: 1,
+              resolvedFonts: [],
+            },
+          }),
+        );
+      } else if (message.type === 'certification.request') {
+        socket.send(
+          JSON.stringify({
+            type: 'certification.result',
+            requestId: message.requestId,
+            result: { valid: true, checks: [], errors: [] },
+          }),
+        );
+      }
+    });
+    return { socket, transparentPixel };
+  }
+
+  it('preserves Match by name across MCP and a standalone save and reopen', async () => {
+    const session = createPromptedFixture('image-lookup');
+    const sessionId = session.id;
+    const { transparentPixel } = await mockExportEditor();
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const response = await client.callTool({ name, arguments: { sessionId, ...args } });
+      expect(response.isError, JSON.stringify(response.content)).not.toBe(true);
+      return response.structuredContent;
+    };
+    const path = `match-by-name-${randomUUID()}.ogs`;
+    const thumbnail = templateThumbnailName(session.snapshot().project);
+    const lookup = { targetProperty: 'src', imageLookup: 'embedded-name' };
+    const valueMap = { away: `data:image/png;base64,${transparentPixel}` };
+    try {
+      await call('ograf_apply_operations', {
+        expectedRevision: 0,
+        operations: [
+          { type: 'add_asset', name: 'Macau.png', mimeType: 'image/png', data: transparentPixel },
+          { type: 'set_data_field', fieldType: 'text', key: 'team', defaultValue: 'Macau.png' },
+          { type: 'add_layer', kind: 'image', name: 'Logo' },
+          { type: 'add_layer', kind: 'rectangle', name: 'Trigger' },
+          {
+            type: 'set_layer_bindings',
+            layerName: 'Logo',
+            bindings: [{ fieldKey: 'team', ...lookup, valueMap }],
+          },
+        ],
+      });
+      const main = session.snapshot().project.compositions[0]!;
+      const fieldId = main.dataFields[0]!.id;
+      const logo = main.layers.find((layer) => layer.name === 'Logo')!;
+      const binding = { fieldId, ...lookup, valueMap };
+      expect(logo.bindings).toEqual([binding]);
+      const action = { type: 'property', targetLayerId: logo.id, ...lookup, value: 'Macau.png' };
+      const rule = { id: 'swap', name: 'Swap', enabled: true, trigger: 'click', actions: [action] };
+      const edits = [
+        { type: 'set_layer_bindings', layerId: logo.id, bindings: [binding] },
+        { type: 'set_layer_visual_rules', layerName: 'Trigger', rules: [rule] },
+      ];
+      await call('ograf_apply_operations', { expectedRevision: 1, operations: edits });
+      const query = await call('ograf_inspect_scene', { mode: 'query', boundFieldKeys: ['team'] });
+      expect(query).toMatchObject({
+        layers: [{ id: logo.id, bindings: [{ fieldKey: 'team', ...lookup }] }],
+      });
+      await call('ograf_save_project', { path, confirm: true });
+      await call('ograf_open_project', { sessionId: 'image-reopened', path });
+      const reopened = await call('ograf_get_project', { sessionId: 'image-reopened' });
+      expect(reopened).toMatchObject({
+        project: {
+          compositions: [
+            {
+              layers: [
+                { name: 'Logo', bindings: [binding] },
+                { name: 'Trigger', visualRules: [{ actions: [action] }] },
+              ],
+            },
+          ],
+        },
+      });
+    } finally {
+      host.workspace.delete(session.id);
+      if (host.workspace.sessions.has('image-reopened')) host.workspace.delete('image-reopened');
+      await Promise.all(
+        [path, thumbnail].map((file) =>
+          unlink(host.workspace.resolveAllowedPath(file)).catch(() => undefined),
+        ),
+      );
+    }
+  });
+
+  it('preserves Match by name through the in-app operation tool', async () => {
+    const session = createPromptedFixture('image-lookup-in-app');
+    const records = createOGrafToolRecords(host.workspace, host.bridge, { inApp: true });
+    const apply = filterInAppToolRecords(records).find(
+      (tool) => tool.name === 'ograf_apply_operations',
+    )!;
+    expect(JSON.stringify(providerToolDefinition(apply).inputSchema)).toContain('imageLookup');
+    const lookup = { targetProperty: 'src', imageLookup: 'embedded-name' };
+    const action = { type: 'property', ...lookup, value: 'Logo.png' };
+    const input = z.object(apply.config.inputSchema).parse({
+      sessionId: session.id,
+      expectedRevision: 0,
+      operations: [
+        { type: 'add_layer', kind: 'image', name: 'Logo' },
+        { type: 'set_data_field', key: 'logo', fieldType: 'text', defaultValue: 'Logo.png' },
+        {
+          type: 'set_layer_bindings',
+          layerName: 'Logo',
+          bindings: [{ fieldKey: 'logo', ...lookup }],
+        },
+        {
+          type: 'set_layer_visual_rules',
+          layerName: 'Logo',
+          rules: [{ id: 'swap', name: 'Swap', enabled: true, trigger: 'click', actions: [action] }],
+        },
+      ],
+    });
+    await apply.handler(input);
+    expect(session.snapshot().project.compositions[0]!.layers[0]).toMatchObject({
+      bindings: [lookup],
+      visualRules: [{ actions: [action] }],
+    });
+  });
+
+  it('keeps image name lookup opt-in and rejects invalid changes atomically', async () => {
+    const session = createPromptedFixture('image-lookup-validation');
+    const apply = (operations: unknown[]) =>
+      client.callTool({
+        name: 'ograf_apply_operations',
+        arguments: { sessionId: session.id, expectedRevision: session.revision, operations },
+      });
+    const binding = { fieldKey: 'logo', targetProperty: 'src' };
+    const enabled = { ...binding, imageLookup: 'embedded-name' };
+    const bind = (layerName: string, entry: unknown) => ({
+      type: 'set_layer_bindings',
+      layerName,
+      bindings: [entry],
+    });
+    const created = await apply([
+      { type: 'add_layer', kind: 'image', name: 'Logo' },
+      { type: 'add_layer', kind: 'text', name: 'Label' },
+      { type: 'set_data_field', key: 'logo', fieldType: 'text', defaultValue: 'unknown.png' },
+      bind('Logo', binding),
+    ]);
+    expect(created.isError, JSON.stringify(created.content)).not.toBe(true);
+    const before = session.snapshot();
+    expect(before.project.compositions[0]!.layers[0]!.bindings[0]).not.toHaveProperty(
+      'imageLookup',
+    );
+    for (const invalid of [
+      bind('Logo', { ...binding, imageLookup: 'unsupported' }),
+      bind('Label', { ...enabled, targetProperty: 'content' }),
+      bind('Label', enabled),
+      { type: 'set_layer_binding', layerName: 'Label', binding: enabled },
+    ]) {
+      const result = await apply([bind('Logo', enabled), invalid]);
+      expect(result.isError, JSON.stringify(result.content)).toBe(true);
+      expect(session.revision).toBe(before.revision);
+    }
+    const changed = await apply([bind('Logo', enabled)]);
+    expect(changed.isError, JSON.stringify(changed.content)).not.toBe(true);
+    expect(session.snapshot().project.compositions[0]!.layers[0]!.bindings[0]).toMatchObject({
+      imageLookup: 'embedded-name',
+    });
+  });
+
+  it('reports unresolved export fonts to MCP callers without altering the saved project', async () => {
+    const { socket } = await mockExportEditor();
+    const project = createProject();
+    const layer = createLayerOfKind('text');
+    if (layer.element.type !== 'text') throw new Error('Expected text');
+    layer.element.fontFamily = 'Unlisted Broadcast Typeface';
+    layer.keyframes = [createLayerKeyframe(0, createDefaultTransform())];
+    project.compositions[0]!.layers.push(layer);
+    const session = host.workspace.create('export-font-warning', project);
+    const before = session.snapshot();
+    const path = `fonts-${randomUUID()}.ograf.zip`;
+    const target = host.workspace.resolveAllowedPath(path);
+    try {
+      const result = await client.callTool({
+        name: 'ograf_export_package',
+        arguments: { sessionId: session.id, path, confirm: true },
+      });
+      expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        fontWarnings: [expect.stringContaining('Unlisted Broadcast Typeface')],
+      });
+      expect(JSON.stringify(result.content)).toContain('Unlisted Broadcast Typeface');
+      expect(session.snapshot()).toEqual(before);
+    } finally {
+      host.workspace.delete(session.id);
+      socket.close();
+      await unlink(target).catch(() => undefined);
+    }
+  });
+
+  it('uses shared texture labels only for HTML exported from the active editor session', async () => {
+    const { socket } = await mockExportEditor();
+    const session = host.workspace.get('editor');
+    const previous = session.snapshot().project;
+    const project = createProject({ supportsNonRealTime: false });
+    project.compositions[0]!.backgroundPaint = createMediaPaint({
+      source: { kind: 'live', inputType: 'nodos', tag: 'TextureInput4' },
+    });
+    session.replaceExternal(project, 'Open child template');
+    const independent = host.workspace.create('texture-copy', {
+      ...project,
+      nodosTextureSlotLabels: { TextureInput4: 'Guest camera' },
+    });
+    socket.send(
+      JSON.stringify({
+        type: 'editor.hello',
+        project,
+        componentGraphContext: createComponentGraphContext(project.id, ['child'], null, []),
+        nodosTextureSlotLabels: { TextureInput4: 'Host camera' },
+      }),
+    );
+    try {
+      await vi.waitFor(() => expect(host.bridge.health.certificationReady).toBe(true));
+      for (const [sessionId, displayName] of [
+        ['editor', 'Host camera'],
+        [independent.id, 'Guest camera'],
+      ] as const) {
+        const path = `texture-export-${randomUUID()}.html`;
+        const target = host.workspace.resolveAllowedPath(path);
+        try {
+          const result = await client.callTool({
+            name: 'ograf_export_package',
+            arguments: { sessionId, path, profile: 'realtime', confirm: true },
+          });
+          expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+          const html = await readFile(target, 'utf8');
+          const pins = JSON.parse(
+            html.match(/id="nodos-inputs" type="application\/json">([\s\S]*?)<\/script>/)![1]!,
+          );
+          expect(pins).toContainEqual({
+            name: 'TextureInput4',
+            type: 'nos.sys.vulkan.Texture',
+            displayName,
+          });
+        } finally {
+          await unlink(target).catch(() => undefined);
+        }
+      }
+      expect(session.snapshot().project.nodosTextureSlotLabels).toBeUndefined();
+    } finally {
+      host.workspace.delete(independent.id);
+      session.replaceExternal(previous, 'Restore editor project');
+    }
+  });
+
+  it('exports standalone HTML and ZIP separately with the same prompt metadata', async () => {
+    const { socket, transparentPixel } = await mockExportEditor();
+    const session = host.workspace.get('editor');
+    const project = session.snapshot().project;
+    project.authoringPrompts = [
+      ...(project.authoringPrompts ?? []),
+      { id: 'export-prompt', text: 'Make a navy headline.' },
+    ];
+    session.replaceExternal(project, 'Test prompt metadata');
+    socket.send(JSON.stringify({ type: 'editor.hello', project }));
+    await vi.waitFor(() => expect(host.bridge.health.certificationReady).toBe(true));
+    const stem = `standalone-export-test-${randomUUID()}`;
+    const name = `${stem}.ograf.zip`;
+    const target = host.workspace.resolveAllowedPath(name);
+    const htmlTarget = host.workspace.resolveAllowedPath(`${stem}.html`);
+    try {
+      const htmlExport = await client.callTool({
+        name: 'ograf_export_package',
+        arguments: { sessionId: 'editor', path: `${stem}.html`, profile: 'dual', confirm: true },
+      });
+      expect(htmlExport.isError, JSON.stringify(htmlExport.content)).not.toBe(true);
+      expect(htmlExport.structuredContent).toMatchObject({ format: 'html', path: htmlTarget });
+      await expect(readFile(target)).rejects.toMatchObject({ code: 'ENOENT' });
+      const html = await readFile(htmlTarget, 'utf8');
+      const payload = JSON.parse(html.match(/id="ograf-package">([\s\S]*?)<\/script>/)![1]!);
+      expect(html).toContain('OGraf Studio playback license');
+      expect(payload.manifest.v_ografStudioAuthoringPrompts.templates[0].prompts).toEqual(
+        project.authoringPrompts,
+      );
+      const exported = await client.callTool({
+        name: 'ograf_export_package',
+        arguments: { sessionId: 'editor', path: name, profile: 'dual', confirm: true },
+      });
+      expect(exported.isError, JSON.stringify(exported.content)).not.toBe(true);
+      const zip = await JSZip.loadAsync(await readFile(target));
+      const manifestFile = Object.keys(zip.files).find((path) => path.endsWith('.ograf.json'))!;
+      const manifest = JSON.parse(await zip.file(manifestFile)!.async('string'));
+      expect(manifest.main).toBe('main.js');
+      expect(zip.file('main.js')).not.toBeNull();
+      expect(exported.structuredContent).toMatchObject({ format: 'zip', path: target });
+      expect(Object.keys(zip.files).some((path) => path.endsWith('.html'))).toBe(false);
+      expect(manifest.v_ografStudioAuthoringPrompts).toEqual(
+        payload.manifest.v_ografStudioAuthoringPrompts,
+      );
+      const licensePath = 'licenses/OGRAF-STUDIO-AGPL-3.0.txt';
+      expect(await zip.file('main.js')!.async('string')).toContain(licensePath);
+      expect(await zip.file(licensePath)!.async('nodebuffer')).toEqual(
+        await readFile(new URL('../../../LICENSE', import.meta.url)),
+      );
+      expect(await zip.file(manifest.thumbnails[0].file)!.async('base64')).toBe(transparentPixel);
+    } finally {
+      await Promise.all([target, htmlTarget].map((file) => unlink(file).catch(() => undefined)));
+    }
+  });
+
   it('returns a short-lived PNG URL and optional inline image without mutating revision', async () => {
     const port = (host.httpServer.address() as AddressInfo).port;
     const socket = new WebSocket(`ws://127.0.0.1:${port}/editor`);
@@ -2946,13 +4741,6 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
       socket.once('open', resolve);
       socket.once('error', reject);
     });
-    socket.send(
-      JSON.stringify({
-        type: 'editor.hello',
-        project: host.workspace.get('editor').snapshot().project,
-      }),
-    );
-    await new Promise<void>((resolve) => socket.once('message', () => resolve()));
     const before = host.workspace.get('editor').revision;
 
     const transparentPixel =
@@ -2963,6 +4751,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
     let presentedRender: string | undefined;
     let presentedFrames: number[] | undefined;
     let stripRequestCount = 0;
+    let failNextTextMeasurement = false;
     let resolveProposalDecision: ((result: { status: string; revision?: number }) => void) | null =
       null;
     socket.on('message', (raw) => {
@@ -3043,6 +4832,17 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
           }),
         );
       } else if (message.type === 'measure-text.request') {
+        if (failNextTextMeasurement) {
+          failNextTextMeasurement = false;
+          socket.send(
+            JSON.stringify({
+              type: 'measure-text.result',
+              requestId: message.requestId,
+              error: 'Browser text measurement timed out',
+            }),
+          );
+          return;
+        }
         socket.send(
           JSON.stringify({
             type: 'measure-text.result',
@@ -3073,6 +4873,17 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
         );
       }
     });
+
+    // Install the heartbeat responder before hello: ack and the first heartbeat may share one
+    // WebSocket read, so awaiting ack before installing this listener can lose the heartbeat.
+    const acknowledged = new Promise<void>((resolve) => socket.once('message', () => resolve()));
+    socket.send(
+      JSON.stringify({
+        type: 'editor.hello',
+        project: host.workspace.get('editor').snapshot().project,
+      }),
+    );
+    await acknowledged;
 
     const result = await client.callTool({
       name: 'ograf_capture',
@@ -3136,7 +4947,7 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
       name: 'ograf_measure_text',
       arguments: { sessionId: 'editor', layerId: textLayer!.id, text: 'A long title' },
     });
-    expect(measurement.isError).not.toBe(true);
+    expect(measurement.isError, JSON.stringify(measurement.content)).not.toBe(true);
     expect(measurement.structuredContent).toMatchObject({
       frame: expect.any(Number),
       overflowsParent: true,
@@ -3162,6 +4973,29 @@ void mainImage(out vec4 color, in vec2 coord) { color = vec4(amount); }`,
       (overflowValidation.structuredContent as { overflowSummary: { degenerate: number } })
         .overflowSummary.degenerate,
     ).toBeGreaterThan(0);
+    expect(host.workspace.get('editor').revision).toBe(before);
+
+    failNextTextMeasurement = true;
+    const incomplete = await client.callTool({
+      name: 'ograf_validate_project',
+      arguments: { sessionId: 'editor', browserTextOverflow: true },
+    });
+    expect(incomplete.structuredContent).toMatchObject({
+      overflowSummary: { complete: false, checked: 0, unmeasured: expect.any(Number) },
+      overflowChecks: expect.arrayContaining([
+        expect.objectContaining({
+          measurementStatus: 'unmeasured',
+          measurementError: expect.stringContaining('timed out'),
+        }),
+      ]),
+    });
+    const retry = await client.callTool({
+      name: 'ograf_validate_project',
+      arguments: { sessionId: 'editor', browserTextOverflow: true },
+    });
+    expect(retry.structuredContent).toMatchObject({
+      overflowSummary: { complete: true, unmeasured: 0 },
+    });
     expect(host.workspace.get('editor').revision).toBe(before);
 
     const stripsBeforeProposal = stripRequestCount;

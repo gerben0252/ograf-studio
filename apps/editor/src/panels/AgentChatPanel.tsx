@@ -6,6 +6,7 @@ import {
 } from '@ograf-editor/agent-tools/chat-references';
 import { AreaReferenceCapture } from '../components/AreaReferenceCapture';
 import { VoiceDictationButton } from '../components/VoiceDictationButton';
+import { CollapsibleSection } from '../components/CollapsibleSection';
 import { appendDictatedText, useDictationState } from '../state/speechDictation';
 import {
   cancelAgentChat,
@@ -48,6 +49,11 @@ export function AgentChatPanel() {
   }, [pendingProposalId]);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const projectId = useProjectStore((state) => state.project.id);
+  const savedPrompts = useProjectStore((state) => state.project.authoringPrompts);
+  const [promptCopyStatus, setPromptCopyStatus] = useState<{
+    projectId: string;
+    message: string;
+  } | null>(null);
   const [now, setNow] = useState(Date.now());
   const [manualReferences, setManualReferences] = useState<AgentLayerReference[]>([]);
   const [dragActive, setDragActive] = useState(false);
@@ -143,11 +149,7 @@ export function AgentChatPanel() {
       );
       return;
     }
-    sendAgentChat(
-      text.trim() || 'Apply the instructions for the attached numbered areas.',
-      references,
-      areaReferences,
-    );
+    sendAgentChat(text, references, areaReferences);
     setText('');
     setManualReferences([]);
     setAreaReferences([]);
@@ -204,40 +206,46 @@ export function AgentChatPanel() {
           <span>The next prompt will target this layer explicitly.</span>
         </div>
       ) : null}
-      <div className="agent-chat-status">
-        <span className={enabled ? 'online' : ''} />
-        {chat.configured
-          ? `${chat.provider} · ${chat.model}`
-          : chat.configured === false
-            ? 'Agent not configured'
-            : 'Checking agent configuration…'}
-      </div>
+      <CollapsibleSection
+        sectionId="assistant.connection"
+        title="Connection & concurrency"
+        defaultOpen={false}
+      >
+        <div className="agent-chat-status">
+          <span className={enabled ? 'online' : ''} />
+          {chat.configured
+            ? `${chat.provider} · ${chat.model}`
+            : chat.configured === false
+              ? 'Agent not configured'
+              : 'Checking agent configuration…'}
+        </div>
+        <div className="agent-chat-concurrency">
+          <span>
+            {chat.externalAgentActive ? 'External MCP agent active' : 'No external MCP activity'}
+          </span>
+          <label>
+            <input
+              type="checkbox"
+              checked={chat.exclusive}
+              onChange={(event) => setAgentChatExclusive(event.target.checked)}
+              disabled={!connected || !authoritative}
+            />
+            Exclusive while chatting
+          </label>
+        </div>
+        {!authoritative ? (
+          <div className="agent-chat-notice error">
+            This tab is not the active editor session. Reload it to make this tab authoritative.
+          </div>
+        ) : !connected ? (
+          <div className="agent-chat-notice">The local OGraf Studio server is offline.</div>
+        ) : chat.configured === false ? (
+          <div className="agent-chat-notice">
+            {chat.configMessage ?? 'Configure a provider on the local server and restart it.'}
+          </div>
+        ) : null}
+      </CollapsibleSection>
       <AgentReviewPanel />
-      <div className="agent-chat-concurrency">
-        <span>
-          {chat.externalAgentActive ? 'External MCP agent active' : 'No external MCP activity'}
-        </span>
-        <label>
-          <input
-            type="checkbox"
-            checked={chat.exclusive}
-            onChange={(event) => setAgentChatExclusive(event.target.checked)}
-            disabled={!connected || !authoritative}
-          />
-          Exclusive while chatting
-        </label>
-      </div>
-      {!authoritative ? (
-        <div className="agent-chat-notice error">
-          This tab is not the active editor session. Reload it to make this tab authoritative.
-        </div>
-      ) : !connected ? (
-        <div className="agent-chat-notice">The local OGraf Studio server is offline.</div>
-      ) : chat.configured === false ? (
-        <div className="agent-chat-notice">
-          {chat.configMessage ?? 'Configure a provider on the local server and restart it.'}
-        </div>
-      ) : null}
       <div
         className={`agent-chat-progress${busy && elapsedSeconds >= 60 ? ' delayed' : ''}${chat.progress?.phase === 'error' ? ' error' : ''}`}
         role="status"
@@ -257,6 +265,11 @@ export function AgentChatPanel() {
           {busy ? elapsedLabel(elapsedSeconds) : ''}
         </span>
       </div>
+      {chat.context ? (
+        <p className="agent-chat-context" role="status" aria-label="Estimated assistant context">
+          {chat.context.message}
+        </p>
+      ) : null}
       <div className="agent-chat-transcript" ref={scrollRef} aria-live="polite">
         {transcriptEntries.length === 0 ? (
           <div className="agent-chat-empty">
@@ -292,6 +305,65 @@ export function AgentChatPanel() {
         <span>Session: {usageLabel(chat.sessionUsage)}</span>
         <span>Project: {usageLabel(chat.projectUsage)}</span>
       </div>
+      {savedPrompts?.length ? (
+        <CollapsibleSection
+          sectionId="assistant.saved-prompts"
+          title={`Saved prompts (${savedPrompts.length})`}
+          className="agent-saved-prompts"
+        >
+          <ol className="agent-saved-prompt-list" aria-label="Template prompts">
+            {savedPrompts.map((prompt, index) => {
+              const label = index === 0 ? 'Original prompt' : `Follow-up ${index}`;
+              return (
+                <li key={prompt.id}>
+                  <button
+                    className="agent-saved-prompt-use"
+                    type="button"
+                    disabled={busy || dictating}
+                    onClick={() => {
+                      setText(prompt.text);
+                      requestAnimationFrame(() => inputRef.current?.focus());
+                    }}
+                  >
+                    <strong>{label}</strong>
+                    <span className="agent-saved-prompt-action">
+                      {text ? 'Replace draft' : 'Use prompt'}
+                    </span>
+                    <span className="agent-saved-prompt-preview">
+                      {prompt.text.length > 160 ? `${prompt.text.slice(0, 160)}…` : prompt.text}
+                    </span>
+                  </button>
+                  <button
+                    className="agent-saved-prompt-copy"
+                    type="button"
+                    aria-label={`Copy ${label.toLowerCase()}`}
+                    title="Copy full prompt to clipboard"
+                    onClick={async (event) => {
+                      const clipboard =
+                        event.currentTarget.ownerDocument.defaultView?.navigator.clipboard;
+                      let message = 'Could not copy. Open the prompt to copy it from the draft.';
+                      if (clipboard) {
+                        try {
+                          await clipboard.writeText(prompt.text);
+                          message = `${label} copied to clipboard.`;
+                        } catch {
+                          // The browser may deny clipboard access to this window.
+                        }
+                      }
+                      setPromptCopyStatus({ projectId, message });
+                    }}
+                  >
+                    Copy
+                  </button>
+                </li>
+              );
+            })}
+          </ol>
+          <p className="agent-saved-prompt-copy-status" role="status">
+            {promptCopyStatus?.projectId === projectId ? promptCopyStatus.message : ''}
+          </p>
+        </CollapsibleSection>
+      ) : null}
       <div className="agent-chat-composer">
         <div className="agent-composer-tools">
           <button
@@ -422,6 +494,9 @@ export function AgentChatPanel() {
             ))}
           </div>
         ) : null}
+        <p className="agent-chat-prompt-disclosure">
+          Sent prompts are saved with the template and included in exports.
+        </p>
         <textarea
           ref={inputRef}
           value={text}
@@ -433,7 +508,7 @@ export function AgentChatPanel() {
             }
           }}
           placeholder={busy ? 'Agent is working…' : 'Ask OGraf Studio…'}
-          disabled={!enabled || busy}
+          disabled={busy}
           rows={3}
         />
         {busy ? (

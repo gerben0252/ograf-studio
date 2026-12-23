@@ -31,7 +31,7 @@ Double all speeds without touching keys: `set_tiling_pattern` with `patternName:
 Use `rowOverrides: [{row: 1, cycles: 0, blur: 2}]` to pause only row two; this replaces the override
 array, so include existing overrides you want to retain. Omitted patch fields remain unchanged.
 
-# Example: illuminated path and independent matte
+# Example: illuminated donut and independent matte
 
 Use ordinary `ograf_apply_operations` operations. The path carries its own paint; the ellipse is
 only needed when a separate moving reveal is intended. Assign semantics as appropriate afterward.
@@ -40,14 +40,11 @@ only needed when a separate moving reveal is intended. Assign semantics as appro
 [
   {
     "type": "add_layer",
-    "kind": "path",
+    "kind": "donut",
     "name": "Letter O",
     "transform": { "x": 200, "y": 200, "width": 240, "height": 240 },
     "element": {
-      "d": "M50 0 A50 50 0 1 1 49.99 0 Z M50 25 A25 25 0 1 1 49.99 25 Z",
-      "viewBoxWidth": 100,
-      "viewBoxHeight": 100,
-      "fillRule": "evenodd",
+      "parametricShape": { "kind": "donut", "holeRatio": 0.5 },
       "fill": {
         "type": "linear",
         "angle": 90,
@@ -81,9 +78,14 @@ window; animate the O's `fill.stops[1].offset` for a light sweep. Use `mode: "pa
 geometric matte, or `inverted: true` for a cutout. Read `mask`, `isMaskOnly`, and `maskConsumers`
 from scene queries before changing or deleting a shared source.
 
+For a star use `{kind:"star",points:5,innerRatio:0.5}` or for a polygon use
+`{kind:"polygon",sides:6}`. Ratios range from 0.01 to 0.99 and counts from 3 to 64.
+Set the complete descriptor in `element.parametricShape` on add or `patch.parametricShape` with
+`update_element`. Use `edit_path` with `action:"convert"` before editing individual vertices.
+
 # Example: animated lower third
 
-1. Read capabilities and the current revision, then call `create_lower_third` with the intended
+1. Read capabilities and the current revision, then call `create_recipe` with `recipe: "lower-third"` and the intended
    placement, initial headline/subheadline, field keys, and theme. Keep the default `wipe` for a
    professional mask reveal, or explicitly choose `stagger`, `slide`, or `none` when required.
 2. Capture the returned layer, field, canvas-group, and timeline-group IDs. Refine the ordinary
@@ -94,7 +96,7 @@ from scene queries before changing or deleting a shared source.
 4. Use `ograf_apply_operations` with `mode: "preview"` for uncommitted visual refinements. If the
    change substantially affects layout/theme/motion, use `mode: "propose"` so the human can Accept
    or Reject it in OGraf Studio.
-5. Run `ograf_review_design`, then render entrance start, mid-motion, settled frame, and exit.
+5. Run `ograf_validate_project` with `check: "design"`, then render entrance start, mid-motion, settled frame, and exit.
    Inspect property tracks to confirm stagger and independent easing.
 6. Validate and certify. Save `.ogs` only if requested; export `.ograf.zip` only if requested.
 
@@ -117,13 +119,13 @@ the same batch by `fieldKey`; use `fieldId` after its creation result has been r
    - `namePattern: "D{n} "`;
    - `fieldKeyRewrite: {from: "d1", to: "d{n}"}`;
    - `labelRewrite: {from: "Day 1", to: "Day {n}"}`.
-5. Retarget cloned defaults with `update_data_field` by `fieldKey`; no project read is needed solely
+5. Retarget cloned defaults with `set_data_field` by `fieldKey`; no project read is needed solely
    to recover copied field IDs.
 6. Create a named, color-coded timeline group for each completed day cell using its returned layer
    IDs. This keeps the repeated animation rows navigable without changing the canvas groups or
    compiled OGraf result.
 7. Sample the first, middle, and last cells with `ograf_sample_tracks`, then inspect the complete
-   cascade with `ograf_render_strip` and no explicit `frames`.
+   cascade with `ograf_capture` `mode: "strip"` and no explicit `frames`.
 8. Run summary overflow validation with representative long values, broadcast lint, and exact OGraf
    certification before any requested save or export.
 
@@ -138,7 +140,7 @@ custom frame offsets, rewrite rules, or explicit binding share/clone/clear contr
 For a variable leaderboard supplied by Reality Hub, add an `array` field whose `items` is an
 `object` with scalar properties such as `name` and `score`. Group one row prototype, bind its text
 layers to the array field with `sourcePath: ["name"]` and `["score"]`, then call
-`create_runtime_collection` with that group, `{x:0,y:72}`, capacity 12, and truncate overflow. Use
+`set_runtime_collection` with that group, `{x:0,y:72}`, capacity 12, and truncate overflow. Use
 `ograf_capture` with array `dataOverrides` to verify 0, 1, capacity, and over-capacity cases before
 certification.
 
@@ -146,11 +148,12 @@ certification.
 
 1. Create Brand Kit tokens such as `brand.primary`, `type.headline.family`, and
    `type.headline.size`; bind them to compatible layer properties.
-2. Save the reviewed layer selection as a component. Insert independent instances for graphics
-   that will diverge, or linked instances when later explicit refresh is desired.
-3. To revise the source, update the component snapshot from selected layers, preview a
-   `refresh_component_instances` operation, and present it through `ograf_apply_operations` with
-   `mode: "propose"` when replacement could remove local instance changes.
+2. Save the reviewed layer selection as a component. Insert linked instances for automatic source
+   updates, or independent copies for graphics that will diverge.
+3. Revise canonical source layers with `update_component_layer`, or promote one edited instance
+   and new independent children using `save_component` with its `componentId`. Preview the operation or use
+   `mode: "propose"` for visual review. New children keep their IDs; other instances retain overrides.
+   Retarget any Transitions references before removing a referenced source child.
 4. Accept only after the editor preview is correct; then query semantic roles/tags and rerun design
    QA to confirm every refreshed instance remains legible and on-air safe.
 
@@ -160,8 +163,95 @@ certification.
 2. Call `set_layer_loop` with lifecycle activation, a 30-frame duration, and infinite repeats.
 3. Add local `opacity` keys `0.2 → 1 → 0.2` with Sine easing.
 4. Add local `width` and `height` keys `base → pulse → base` with independent Back/Quad easing.
-5. Inspect with `ograf_get_timeline`, then exercise `playAction`, capture multiple loop phases, and
+5. Inspect with `ograf_get_project` `view: "timeline"`, then exercise `playAction`, capture multiple loop phases, and
    confirm `goToTime` returns the same pixels for the same scheduled timestamp.
 
 The entrance Promise resolves normally while the loop continues. The loop never advances the
-Graphic to another Step; the controller remains responsible for the next action.
+Graphic to another Step. The controller remains responsible for the next action.
+
+## Matching embedded images
+
+Start with an image layer, an operator field keyed `homeLogo` and embedded images named
+`Macau.png` and `Fallback.png`. Replace example IDs with inspected IDs. Both operations
+replace lists, so retain any other bindings and Rules. The Rule watches the existing
+`homeLogo` field by ID and overrides the image when its value is `fallback`.
+
+```json
+[
+  {
+    "type": "set_layer_bindings",
+    "layerId": "logoLayer",
+    "bindings": [
+      {
+        "fieldKey": "homeLogo",
+        "targetProperty": "src",
+        "imageLookup": "embedded-name",
+        "valueMap": { "MAC": "asset:macauImage" }
+      }
+    ]
+  },
+  {
+    "type": "set_layer_visual_rules",
+    "layerId": "logoLayer",
+    "rules": [
+      {
+        "id": "useFallback",
+        "name": "Fallback logo",
+        "enabled": true,
+        "fieldId": "logoField",
+        "operator": "equals",
+        "value": "fallback",
+        "actions": [
+          {
+            "type": "property",
+            "targetProperty": "src",
+            "value": "Fallback.png",
+            "imageLookup": "embedded-name"
+          }
+        ]
+      }
+    ]
+  }
+]
+```
+
+A binding may use `fieldId` instead of `fieldKey`. Keep explicit maps for aliases such as
+`MAC` above. A mapped value wins before name matching. Try `{"homeLogo":"Macau.png"}`,
+then `MAC`, then `fallback`. Verify the visible image for each value in Preview and export.
+Match is exact, including case. Each template checks its own saved image order, including
+original filenames. The first match wins silently. An unknown bare name supplies no replacement.
+Omit `imageLookup` to keep ordinary URL or asset behavior.
+
+In **Properties → Data Bindings → Image lookup**, select **Match by name**.
+**Test with an embedded image** sets Test Data. Use **Data → Fields** to change the saved
+default. In Playout Controls and exported HTML, use **Choose image…** on an image field
+for a local file or paste a URL. The current picture remains while decoding and on failure.
+Apply staged lane edits with Take or Update. Server command limits still apply.
+
+## Image sequence timing
+
+For an existing sequence of three images, delay automatic playback to composition frame 12.
+Image 1 holds until then. In Studio use the sequence start marker or **Auto start frame**.
+
+```json
+{ "type": "update_element", "layerId": "sequence", "patch": { "startFrame": 12 } }
+```
+
+For manual playback instead, key **Source Frame**. These keys reverse from image 3 to 1
+over eight timeline frames. A second equal value holds the first image.
+
+```json
+{
+  "type": "set_property_track",
+  "layerId": "sequence",
+  "property": "sourceFrame",
+  "keys": [
+    { "frame": 0, "value": 3 },
+    { "frame": 8, "value": 1, "easing": "linear" },
+    { "frame": 12, "value": 1 }
+  ]
+}
+```
+
+Seek frames 0, 4, 8, 12 and 4 again. Expect images 3, 2, 1, 1 and 2. Deleting all
+`sourceFrame` keys restores the sequence's automatic start, FPS and Loop settings.

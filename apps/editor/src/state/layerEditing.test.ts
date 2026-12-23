@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   createFieldDefinition,
+  createProject,
   createLayerPropertyKeyframe,
   findLayerKeyframeAtFrame,
+  getLayerTransformAtFrame,
   type Layer,
 } from '@ograf-editor/scene-model';
 import { getActiveComposition, useProjectStore } from './projectStore';
@@ -43,8 +45,37 @@ function positionSignature(layer: Layer) {
 
 describe('layer editing commands', () => {
   beforeEach(() => {
-    useProjectStore.getState().newProject();
+    // Explicit 12/24-frame fixture keeps these editing tests independent of new UI defaults.
+    useProjectStore.getState().loadProject(createProject());
     useTimelineStore.getState().setAutoKeyframe(true);
+  });
+
+  it('keeps authored export keys stable and clears them on layer copies', () => {
+    const store = useProjectStore.getState();
+    const sourceId = store.addLayer('text');
+    const otherId = store.addLayer('rectangle');
+    const layer = (id: string) => activeComposition().layers.find((item) => item.id === id)!;
+
+    store.setLayerExportKey(sourceId, '  Scoreline-1  ');
+    expect(layer(sourceId).exportKey).toBe('Scoreline-1');
+    expect(() => store.setLayerExportKey(otherId, 'Scoreline-1')).toThrow(/already used/);
+    expect(() => store.setLayerExportKey(otherId, 'invalid key')).toThrow(/start with a letter/);
+    expect(layer(otherId).exportKey).toBeUndefined();
+    store.renameLayer(sourceId, 'Renamed score');
+    store.reorderLayers([otherId, sourceId]);
+    expect(layer(sourceId).exportKey).toBe('Scoreline-1');
+
+    const [duplicate] = store.duplicateLayers([sourceId]);
+    const [pasted] = store.pasteLayers([layer(sourceId)]);
+    expect(layer(duplicate!).exportKey).toBeUndefined();
+    expect(layer(pasted!).exportKey).toBeUndefined();
+    expect(layer(sourceId).exportKey).toBe('Scoreline-1');
+
+    store.toggleLayerLock(sourceId);
+    expect(() => store.setLayerExportKey(sourceId, '')).toThrow(/Unlock/);
+    store.toggleLayerLock(sourceId);
+    store.setLayerExportKey(sourceId, '  ');
+    expect(layer(sourceId)).not.toHaveProperty('exportKey');
   });
 
   it('pastes independent layer copies with fresh IDs and an offset', () => {
@@ -68,6 +99,34 @@ describe('layer editing commands', () => {
     expect(findLayerKeyframeAtFrame(firstCopy, 7)?.transform).toMatchObject({ x: 341, y: 242 });
     expect(firstCopy.element).toEqual(source.element);
   });
+
+  it.each([true, false])(
+    'keeps duplicated parent and mask IDs independent on reopen (grouped %s)',
+    (grouped) => {
+      const s = useProjectStore.getState();
+      const face = s.addLayer('rectangle'),
+        rim = s.addLayer('ellipse'),
+        mask = s.addLayer('rectangle');
+      s.setLayerParent(rim, face);
+      s.setLayerParent(mask, face);
+      s.setLayerMask(rim, { sourceLayerId: mask, mode: 'alpha', inverted: false });
+      if (grouped) s.groupLayers([face, rim, mask]);
+      s.setTransformChildren(face, true, 0);
+      const [second, band, clip] = s.duplicateLayers([face]);
+      const layer = (id: string) => activeComposition().layers.find((item) => item.id === id)!;
+      const start = getLayerTransformAtFrame(layer(second!), 0);
+      const local = getLayerTransformAtFrame(layer(band!), 0);
+      s.updateLayerTransform(second!, 0, { x: start.x + 80, width: start.width / 2, rotation: 35 });
+      const saved = JSON.parse(JSON.stringify(useProjectStore.getState().project));
+      s.loadProject(saved);
+      expect(layer(second!).childTransformReference).toMatchObject(start);
+      expect(layer(clip!).parentId).toBe(second);
+      expect(layer(band!).mask?.sourceLayerId).toBe(clip);
+      expect(getLayerTransformAtFrame(layer(band!), 0)).toEqual(local);
+      expect(getLayerTransformAtFrame(layer(face), 0)).toEqual(start);
+      expect(getLayerTransformAtFrame(layer(second!), 0).x).toBe(start.x + 80);
+    },
+  );
 
   it('duplicates a complete persistent group at the exact authored position', () => {
     const store = useProjectStore.getState();
@@ -166,14 +225,14 @@ describe('layer editing commands', () => {
 
     const refreshedIds = useProjectStore.getState().refreshLinkedComponentInstances(componentId);
     composition = activeComposition();
-    expect(refreshedIds).toHaveLength(4);
+    expect(refreshedIds).toHaveLength(6);
     expect(
       new Set(
         composition.layers
           .filter((layer) => layer.componentLink?.componentId === componentId)
           .map((layer) => layer.componentLink!.instanceId),
       ).size,
-    ).toBe(2);
+    ).toBe(3);
   });
 
   it('detaches an incomplete linked instance copy', () => {
@@ -267,7 +326,7 @@ describe('layer editing commands', () => {
     expect(composition.layers.map((layer) => layer.groupId)).toEqual([null, null]);
   });
 
-  it('saves selected layers as a reusable component and inserts independent instances', () => {
+  it('saves selected layers as a reusable component and protects its linked instances', () => {
     const parentId = useProjectStore.getState().addLayer('rectangle');
     const childId = useProjectStore.getState().addLayer('text');
     useProjectStore.getState().setLayerParent(childId, parentId);
@@ -289,13 +348,13 @@ describe('layer editing commands', () => {
     expect(instanceLayers).toHaveLength(2);
     expect(new Set(instanceLayers.map((layer) => layer.groupId)).size).toBe(1);
     expect(instanceLayers[1]!.parentId).toBe(instanceLayers[0]!.id);
-    expect(findLayerKeyframeAtFrame(instanceLayers[0]!, 12)?.transform).toMatchObject({
+    expect(getLayerTransformAtFrame(instanceLayers[0]!, 12)).toMatchObject({
       x: 160,
       y: 130,
     });
 
-    useProjectStore.getState().removeComponent(componentId!);
-    expect(activeComposition().components).toHaveLength(0);
+    expect(() => useProjectStore.getState().removeComponent(componentId!)).toThrow();
+    expect(activeComposition().components).toHaveLength(1);
     expect(
       activeComposition().layers.filter((layer) => instanceIds.includes(layer.id)),
     ).toHaveLength(2);
@@ -327,6 +386,8 @@ describe('layer editing commands', () => {
 
   it('bakes constraints into every relevant key when composition dimensions change', () => {
     const layerId = useProjectStore.getState().addLayer('rectangle');
+    // Author the later return pose explicitly; lifecycle markers no longer create layer keys.
+    useProjectStore.getState().addLayerKeyframe(layerId, 12);
     useProjectStore.getState().setLayerConstraints(layerId, {
       horizontal: 'right',
       vertical: 'bottom',
@@ -336,6 +397,22 @@ describe('layer editing commands', () => {
     const layer = activeComposition().layers[0]!;
     expect(findLayerKeyframeAtFrame(layer, 6)?.transform).toMatchObject({ x: 200, y: 180 });
     expect(findLayerKeyframeAtFrame(layer, 12)?.transform).toMatchObject({ x: 200, y: 200 });
+  });
+
+  it('preserves animated layer geometry across a one-pixel canvas', () => {
+    const store = useProjectStore.getState();
+    const layerId = store.addLayer('rectangle');
+    store.updateLayerTransform(layerId, 6, { x: -400, y: -200, width: 75, height: 1500 });
+    store.setLayerConstraints(layerId, { horizontal: 'scale', vertical: 'scale' });
+    const layer = () => activeComposition().layers[0]!;
+    const before = getLayerTransformAtFrame(layer(), 6);
+    const xKeys = layer().animationTracks.x?.map(({ id, frame }) => ({ id, frame }));
+
+    store.updateCompositionSettings({ width: 1, height: 1 });
+    expect(getLayerTransformAtFrame(layer(), 6)).toMatchObject({ width: 1, height: 1 });
+    store.updateCompositionSettings({ width: 1920, height: 1080 });
+    expect(getLayerTransformAtFrame(layer(), 6)).toEqual(before);
+    expect(layer().animationTracks.x?.map(({ id, frame }) => ({ id, frame }))).toEqual(xKeys);
   });
 
   it('aligns and distributes unlocked layers at one frame', () => {

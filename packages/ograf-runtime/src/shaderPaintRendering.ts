@@ -7,11 +7,17 @@ import {
   type ShaderPaintSlot,
 } from '@ograf-editor/scene-model';
 import { createShaderPaintMask } from './shaderPaintMask';
+import type { DecodedImage } from './decodedImage';
+import type { ImageSequenceFrameOptions } from './imageSequencePlayback';
+import { textClipPadding } from './textClipMargins';
+import { renderTextAnimationAtFrame } from './textAnimationRendering';
+import { renderChartAnimationAtFrame } from './chartRendering';
 import {
   mountShader,
   disposeShader,
   renderShaderAtTime,
   setShaderCoverage,
+  setShaderTextTint,
   updateShaderParameters,
 } from './shaderRendering';
 
@@ -20,10 +26,17 @@ interface RenderOptions {
   shaderStrokePadding?: number;
   lottieBackingSize?: { width: number; height: number };
   requiresImageAlpha?: boolean;
+  stagedImage?: DecodedImage | undefined;
+  frameRate?: number;
 }
 interface NativeContent {
   render(host: HTMLElement, element: Element, options: RenderOptions): void;
-  renderAtTime(host: HTMLElement, element: Element, elapsedMs: number): void;
+  renderAtTime(
+    host: HTMLElement,
+    element: Element,
+    elapsedMs: number,
+    options?: ImageSequenceFrameOptions,
+  ): void;
   ready(host: HTMLElement): Promise<void>;
   refreshLayout(host: HTMLElement): void;
   dispose(host: HTMLElement): void;
@@ -34,6 +47,7 @@ interface MountedSlot {
   paint: ShaderPaint;
   mask?: ReturnType<typeof createShaderPaintMask>;
   size: { width: number; height: number };
+  textTint: boolean;
 }
 interface MountedPaint {
   container: HTMLElement;
@@ -47,6 +61,8 @@ interface MountedPaint {
   options: RenderOptions;
   native: NativeContent;
   time: number;
+  baseTime: number;
+  baseSequenceFrame?: ImageSequenceFrameOptions | undefined;
   requested: number;
   completed: number;
   busy: boolean;
@@ -89,10 +105,10 @@ export function shaderStrokePaddingForLayer(layer: {
   return width > 0 ? Math.ceil(width * 2) + 2 : 0;
 }
 
-function strokePadding(element: Element, options: RenderOptions): number {
+function textBackingPadding(element: Element, options: RenderOptions): number {
   if (element.type !== 'text') return 0;
   return Math.max(
-    0,
+    textClipPadding(element),
     options.shaderStrokePadding ??
       (element.strokeWidth > 0 ? Math.ceil(element.strokeWidth * 2) + 2 : 0),
   );
@@ -182,17 +198,45 @@ function drawRequestedFrame(mounted: MountedPaint): void {
     return;
   const revision = mounted.requested;
   const elapsedMs = mounted.time;
+  const baseElapsedMs = mounted.baseTime;
   const configuration = mounted.configuration;
   mounted.busy = true;
   void (async () => {
-    mounted.native.renderAtTime(mounted.baseHost, mounted.baseElement, elapsedMs);
+    mounted.native.renderAtTime(
+      mounted.baseHost,
+      mounted.baseElement,
+      baseElapsedMs,
+      mounted.baseSequenceFrame,
+    );
+    if (
+      mounted.baseElement.type === 'chart' &&
+      mounted.container.dataset.ografChartAnimationFrame !== undefined
+    ) {
+      mounted.baseHost.dataset.ografChartAnimationFrame =
+        mounted.container.dataset.ografChartAnimationFrame;
+      renderChartAnimationAtFrame(
+        mounted.baseHost,
+        mounted.baseElement,
+        Number(mounted.container.dataset.ografChartAnimationFrame),
+      );
+    }
+    const textFrame = Number(mounted.container.dataset.ografTextAnimationFrame);
+    if (
+      mounted.baseElement.type === 'text' &&
+      mounted.container.dataset.ografTextAnimationFrame !== undefined &&
+      Number.isFinite(textFrame)
+    ) {
+      renderTextAnimationAtFrame(mounted.baseHost, mounted.baseElement, textFrame);
+    }
     await mounted.native.ready(mounted.baseHost);
     for (const entry of slots) {
       if (mounted.disposed || mounted.configuration !== configuration) return;
       await entry.mask!.ready;
-      const coverage = await entry.mask!.update(elapsedMs);
+      const coverage = await entry.mask!.update(elapsedMs, { immutableChartSnapshot: true });
       if (mounted.disposed || mounted.configuration !== configuration) return;
       if (coverage) setShaderCoverage(entry.host, coverage as TexImageSource);
+      if (coverage && entry.textTint)
+        setShaderTextTint(entry.host, entry.mask!.textTint() as TexImageSource | null);
       renderShaderAtTime(entry.host, elapsedMs);
     }
   })()
@@ -212,9 +256,16 @@ function drawRequestedFrame(mounted: MountedPaint): void {
     });
 }
 
-function requestFrame(mounted: MountedPaint, elapsedMs: number): void {
+function requestFrame(
+  mounted: MountedPaint,
+  elapsedMs: number,
+  baseElapsedMs = elapsedMs,
+  baseSequenceFrame?: ImageSequenceFrameOptions,
+): void {
   if (mounted.error) throw mounted.error;
   mounted.time = elapsedMs;
+  mounted.baseTime = baseElapsedMs;
+  mounted.baseSequenceFrame = baseSequenceFrame;
   mounted.requested += 1;
   drawRequestedFrame(mounted);
 }
@@ -227,6 +278,7 @@ function refreshMasks(mounted: MountedPaint, element: Element): void {
       slot: entry.slot,
       padding: mounted.padding,
       refreshTextLayout: () => mounted.native.refreshLayout(mounted.baseHost),
+      textTint: entry.textTint,
     });
   }
 }
@@ -237,7 +289,7 @@ function configureBase(mounted: MountedPaint, element: Element): void {
   mounted.baseHost.style.opacity = ['image', 'image-sequence', 'lottie'].includes(element.type)
     ? '0'
     : '';
-  mounted.baseHost.style.zIndex = '1';
+  mounted.baseHost.style.zIndex = element.type === 'chart' ? 'auto' : '1';
   mounted.native.render(mounted.baseHost, mounted.baseElement, {
     ...mounted.options,
     requiresImageAlpha: true,
@@ -266,8 +318,18 @@ function reconcileSlots(mounted: MountedPaint, element: Element): boolean {
     changed = true;
   }
   for (const { slot, paint } of desired) {
+    const textTint =
+      mounted.container.dataset.ografExperimentalShaderTint === 'true' &&
+      slot === 'fill' &&
+      element.type === 'text' &&
+      !!element.textAnimation.animators?.some(
+        (animator) => animator.enabled && animator.properties.color,
+      );
     let entry = mounted.slots.get(slot);
-    if (entry && !updateShaderParameters(entry.host, paint, layout.size)) {
+    if (
+      entry &&
+      (entry.textTint !== textTint || !updateShaderParameters(entry.host, paint, layout.size))
+    ) {
       removeSlot(entry);
       mounted.slots.delete(slot);
       entry = undefined;
@@ -277,7 +339,7 @@ function reconcileSlots(mounted: MountedPaint, element: Element): boolean {
       host.dataset.ografShaderSlotHost = slot;
       Object.assign(host.style, { position: 'absolute', pointerEvents: 'none' });
       mounted.visualHost.appendChild(host);
-      mountShader(host, paint, layout.size, true);
+      mountShader(host, paint, layout.size, true, textTint);
       const canvas = host.querySelector<HTMLCanvasElement>('[data-ograf-shader-canvas]');
       if (!canvas) throw new Error(`Shader ${slot} canvas was not created.`);
       canvas.dataset.ografShaderSlot = slot;
@@ -287,13 +349,14 @@ function reconcileSlots(mounted: MountedPaint, element: Element): boolean {
         width: '100%',
         height: '100%',
       });
-      entry = { slot, host, paint, size: { width: canvas.width, height: canvas.height } };
+      entry = { slot, host, paint, size: { width: canvas.width, height: canvas.height }, textTint };
       mounted.slots.set(slot, entry);
       changed = true;
     }
     entry.paint = paint;
     Object.assign(entry.host.style, layout.style, {
-      zIndex: slot === 'fill' && element.type === 'text' ? '2' : '0',
+      zIndex:
+        element.type === 'chart' ? '1' : slot === 'fill' && element.type === 'text' ? '2' : '0',
     });
     mounted.visualHost.appendChild(entry.host);
   }
@@ -320,6 +383,8 @@ export function mountShaderPaintContent(
   container.appendChild(visualHost);
   const baseHost = container.ownerDocument.createElement('div');
   baseHost.dataset.ografShaderBase = 'true';
+  if (container.dataset.ografExperimentalShaderTint === 'true')
+    baseHost.dataset.ografExperimentalShaderTint = 'true';
   Object.assign(baseHost.style, {
     position: 'absolute',
     inset: '0',
@@ -336,11 +401,12 @@ export function mountShaderPaintContent(
     baseElement: element,
     baseIdentity: '',
     slots: new Map(),
-    padding: strokePadding(element, options),
+    padding: textBackingPadding(element, options),
     configuration: 0,
     options,
     native,
     time: 0,
+    baseTime: 0,
     requested: 0,
     completed: -1,
     busy: false,
@@ -364,7 +430,7 @@ export function updateShaderPaintContent(
 ): boolean {
   const mounted = mountedPaints.get(container);
   if (!mounted || getElementShaderPaints(element).length === 0) return false;
-  const padding = strokePadding(element, options);
+  const padding = textBackingPadding(element, options);
   const paddingChanged = padding !== mounted.padding;
   mounted.padding = padding;
   mounted.options = options;
@@ -382,14 +448,19 @@ export function updateShaderPaintContent(
       throw error;
     }
   }
-  requestFrame(mounted, mounted.time);
+  requestFrame(mounted, mounted.time, mounted.baseTime, mounted.baseSequenceFrame);
   return true;
 }
 
-export function renderShaderPaintAtTime(container: HTMLElement, elapsedMs: number): boolean {
+export function renderShaderPaintAtTime(
+  container: HTMLElement,
+  elapsedMs: number,
+  baseElapsedMs = elapsedMs,
+  baseSequenceFrame?: ImageSequenceFrameOptions,
+): boolean {
   const mounted = mountedPaints.get(container);
   if (!mounted) return false;
-  requestFrame(mounted, elapsedMs);
+  requestFrame(mounted, elapsedMs, baseElapsedMs, baseSequenceFrame);
   return true;
 }
 

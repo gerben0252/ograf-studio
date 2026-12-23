@@ -24,11 +24,19 @@ export const TIMELINE_PROPERTY_TRACK_COLORS: Record<FixedTimelineProperty, strin
   transformOriginX: '#ff7f50',
   transformOriginY: '#2ec4b6',
   strokeWidth: '#ff6ac1',
+  sourceFrame: '#6adbd4',
+  revealThreshold: '#81c784',
   blur: '#64b5f6',
   dropShadowOpacity: '#b0bec5',
   dropShadowOffsetX: '#ef6c75',
   dropShadowOffsetY: '#74c69d',
   dropShadowBlur: '#8c9eff',
+  motionPathProgress: '#26c6da',
+  scale: '#ffa94d',
+  clipLeft: '#9ccc65',
+  clipRight: '#9ccc65',
+  clipTop: '#9ccc65',
+  clipBottom: '#9ccc65',
 };
 
 const GRADIENT_STOP_TRACK_COLORS = [

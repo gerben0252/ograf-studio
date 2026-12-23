@@ -1,5 +1,6 @@
 import type { Composition, ElementType, Layer, LayerMask, LayerTransform } from './types';
 import { getElementShaderPaint } from './shader';
+import { getElementMediaPaint } from './mediaPaint';
 import { effectEnabled, getEffectStack } from './effectStack';
 
 export const ALPHA_MASK_SOURCE_TYPES: readonly ElementType[] = [
@@ -16,15 +17,29 @@ export const PATH_MASK_SOURCE_TYPES: readonly ElementType[] = [
   'pattern',
 ];
 
-export function maskSourceSupportsMode(source: Layer, mode: LayerMask['mode']): boolean {
+function unsupportedAlphaSourceRendering(source: Layer): string | undefined {
+  if (getElementMediaPaint(source.element)) return 'media-rendered';
   if (
-    mode === 'alpha' &&
-    (getElementShaderPaint(source.element) ||
-      getEffectStack(source.effects).some(
-        (effect) => effect.type === 'shader' && effectEnabled(effect, source.effects),
-      ))
+    getElementShaderPaint(source.element) ||
+    getEffectStack(source.effects).some(
+      (effect) => effect.type === 'shader' && effectEnabled(effect, source.effects),
+    )
   )
-    return false;
+    return 'shader-rendered';
+  if (
+    getEffectStack(source.effects).some(
+      (effect) =>
+        effect.type === 'backdrop-blur' &&
+        effectEnabled(effect, source.effects) &&
+        (effect.blendOpacity ?? 1) > 0,
+    )
+  )
+    return 'backdrop-blurred';
+  return undefined;
+}
+
+export function maskSourceSupportsMode(source: Layer, mode: LayerMask['mode']): boolean {
+  if (mode === 'alpha' && unsupportedAlphaSourceRendering(source)) return false;
   return (mode === 'path' ? PATH_MASK_SOURCE_TYPES : ALPHA_MASK_SOURCE_TYPES).includes(
     source.element.type,
   );
@@ -50,16 +65,14 @@ export function layerMaskErrors(composition: Composition): string[] {
     }
     if (source.isGuide)
       errors.push(`Layer "${layer.name}" cannot use guide "${source.name}" as a mask source.`);
-    if (!maskSourceSupportsMode(source, mode))
+    if (!maskSourceSupportsMode(source, mode)) {
+      const rendering = mode === 'alpha' ? unsupportedAlphaSourceRendering(source) : undefined;
       errors.push(
-        mode === 'alpha' &&
-          (getElementShaderPaint(source.element) ||
-            getEffectStack(source.effects).some(
-              (effect) => effect.type === 'shader' && effectEnabled(effect, source.effects),
-            ))
-          ? `Layer "${layer.name}" cannot use shader-rendered "${source.name}" as an alpha-mask source; use a geometric path mask.`
+        rendering
+          ? `Layer "${layer.name}" cannot use ${rendering} "${source.name}" as an alpha-mask source; use a geometric path mask.`
           : `Layer "${layer.name}" ${mode} mask does not support ${source.element.type} source "${source.name}".`,
       );
+    }
     if (owner.get(layer.id) !== owner.get(source.id))
       errors.push(
         `Layer "${layer.name}" mask source must belong to the same runtime collection prototype, or both must be outside collections.`,
@@ -93,10 +106,17 @@ export function assertMaskSourcesRemovable(
 }
 
 export type AffineMatrix = [number, number, number, number, number, number];
-export function transformMatrix(t: LayerTransform): AffineMatrix {
+/** The sampled world matrix is transient and never written into authored keys. */
+export type FrameTransform = LayerTransform & {
+  worldMatrix?: AffineMatrix;
+  parentMatrix?: AffineMatrix;
+};
+
+export function transformMatrix(t: FrameTransform, scale = 1): AffineMatrix {
+  if (t.worldMatrix) return t.worldMatrix;
   const angle = (t.rotation * Math.PI) / 180,
-    c = Math.cos(angle),
-    s = Math.sin(angle);
+    c = Math.cos(angle) * scale,
+    s = Math.sin(angle) * scale;
   const ox = t.width * t.transformOriginX,
     oy = t.height * t.transformOriginY;
   return [c, s, -s, c, t.x + ox - c * ox + s * oy, t.y + oy - s * ox - c * oy];
@@ -108,6 +128,7 @@ export function relativeTransformMatrix(
   const [a, b, c, d, e, f] = transformMatrix(source),
     [u, v, w, x, y, z] = transformMatrix(target);
   const determinant = u * x - v * w;
+  if (!determinant) return [0, 0, 0, 0, 0, 0];
   return [
     (x * a - w * b) / determinant,
     (-v * a + u * b) / determinant,

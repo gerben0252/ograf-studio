@@ -4,6 +4,8 @@ import { AppShell } from './layout/AppShell';
 import { useAutosave } from './state/useAutosave';
 import { useAgentBridge } from './state/agentBridge';
 import { isHostMode, useHostBridge } from './host/hostBridge';
+import { suppressBrowserContextMenu } from './state/browserContextMenu';
+import { installSharedPlayoutAutoFollow } from './state/sharedPlayoutEditor';
 
 function App() {
   // In host mode the embedding page receives autosaves instead of localStorage.
@@ -11,6 +13,8 @@ function App() {
   useHostBridge();
 
   useEffect(() => installEditorShortcuts(window), []);
+  useEffect(() => suppressBrowserContextMenu(document), []);
+  useEffect(() => installSharedPlayoutAutoFollow(), []);
 
   useAgentBridge();
 

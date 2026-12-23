@@ -1,16 +1,34 @@
+import { exportAgentVideo, type AgentVideoRequest } from './agentVideoExport';
 import { useAgentReviewStore, type AgentAuthoringProposal } from './agentReviewStore';
 export { useAgentReviewStore, type AgentAuthoringProposal } from './agentReviewStore';
 import { useEffect } from 'react';
+import type { NodosPackageFile } from './nodosPreset';
+import { setNodosTypes, type NodosTypeList, type NodosTypesResult } from './nodosTypes';
 import type { AgentAreaReference } from '@ograf-editor/agent-tools/chat-references';
+import type { LivePlayoutRequest } from '@ograf-editor/agent-tools/playout';
 import { resolveAgentBridgeUrl } from './agentBridgeUrl';
-import { getTotalFrames, type Project } from '@ograf-editor/scene-model';
+import {
+  createComponentGraphContext,
+  getTotalFrames,
+  randomUuid,
+  type Project,
+} from '@ograf-editor/scene-model';
 import type { ExportArtifacts } from '@ograf-editor/codegen';
 import { create } from 'zustand';
 import { certifyExportArtifacts } from './ografCompatibility';
-import { applyRemoteProjectUpdate } from './historyStore';
+import {
+  applyRemoteProjectUpdate,
+  currentAuthoringPromptTarget,
+  recordAuthoringPrompts,
+  type AuthoringPromptTarget,
+} from './historyStore';
 import { useProjectStore } from './projectStore';
+import { useProjectSetStore } from './projectSetStore';
+import { componentLibraryFromTemplates } from './componentSetLibrary';
 import { useSelectionStore } from './selectionStore';
 import { useTimelineStore } from './timelineStore';
+import { useWorkspaceStore } from './workspaceStore';
+import { normalizeAssistantContextPreferences } from './workspaceModel';
 import {
   captureAgentPng,
   measureAgentText,
@@ -20,6 +38,23 @@ import {
   type AgentStripRequest,
 } from './agentCapture';
 import type { AgentLayerReference } from './agentLayerReference';
+import {
+  archiveTemplateSetForBridge,
+  exportCoordinatedSetForBridge,
+  handleTemplateSetRequest,
+} from './templateSetBridge';
+import type {
+  TemplateSetArchiveRequest,
+  CoordinatedExportRequest,
+} from '@ograf-editor/agent-tools/template-set-storage';
+import {
+  isTemplateTransferRequest,
+  TEMPLATE_TRANSFER_CAPABILITY,
+  type TemplateTransferRequest,
+} from '@ograf-editor/agent-tools/template-transfer-review';
+import { handleTemplateTransferRequest } from './templateTransferReview';
+import { handleLivePlayoutRequest } from './livePlayoutStore';
+import { handlePreviewPlayoutRequest } from './previewPlayoutBridge';
 
 interface AgentBridgeStatus {
   connected: boolean;
@@ -61,6 +96,21 @@ export interface ChatProgress {
   updatedAt: number;
 }
 
+export interface ChatContextReport {
+  type: 'chat.context';
+  turnId: string;
+  model: string;
+  contextWindowTokens: number;
+  historyBudgetTokens: number;
+  toolPageTokens: number;
+  estimatedInputTokens: number;
+  source: 'provider' | 'override' | 'fallback';
+  omittedMessages: number;
+  historyResultId?: string;
+  estimated: true;
+  message: string;
+}
+
 interface AgentChatState {
   configured: boolean | null;
   exclusive: boolean;
@@ -72,6 +122,7 @@ interface AgentChatState {
   activeTurnId: string | null;
   activeTurnStartedAt: number | null;
   progress: ChatProgress | null;
+  context: ChatContextReport | null;
   pendingAssistantText: string;
   sessionUsage: ChatUsage;
   projectUsage: ChatUsage;
@@ -126,6 +177,7 @@ export const useAgentChatStore = create<AgentChatState>((set) => ({
   activeTurnId: null,
   activeTurnStartedAt: null,
   progress: null,
+  context: null,
   pendingAssistantText: '',
   sessionUsage: EMPTY_USAGE,
   projectUsage: EMPTY_USAGE,
@@ -144,7 +196,57 @@ export const useAgentChatStore = create<AgentChatState>((set) => ({
 }));
 
 let sendProposalDecision: ((payload: unknown) => void) | null = null;
-let sendChatPayload: ((payload: unknown) => void) | null = null;
+let sendChatPayload: ((payload: { type: string; [key: string]: unknown }) => boolean) | null = null;
+let pendingPrompt: { turnId: string; target: AuthoringPromptTarget } | null = null;
+let sendNodosPayload: ((payload: unknown) => boolean) | null = null;
+const pendingNodosSends = new Map<string, (result: NodosSendResult) => void>();
+const pendingNodosTypes = new Map<string, (result: NodosTypesResult) => void>();
+
+export interface NodosSendResult {
+  ok: boolean;
+  message: string;
+}
+
+/** Asks Studio's server to serve a template's files and set it as a preset in the Nodos engine at `address`. */
+export function sendNodosPreset(request: {
+  address: string;
+  preset: unknown;
+  files: NodosPackageFile[];
+}): Promise<NodosSendResult> {
+  const requestId = randomUuid();
+  return new Promise((resolve) => {
+    pendingNodosSends.set(requestId, resolve);
+    if (!sendNodosPayload?.({ type: 'nodos.send', requestId, ...request })) {
+      pendingNodosSends.delete(requestId);
+      resolve({
+        ok: false,
+        message: "OGraf Studio's server is not connected; start it to send presets to Nodos.",
+      });
+    }
+  });
+}
+
+/** Asks Studio's server for the structs, tables and enums of the Nodos engine at `address`. */
+export function requestNodosTypes(address: string): Promise<NodosTypesResult> {
+  const requestId = randomUuid();
+  return new Promise((resolve) => {
+    pendingNodosTypes.set(requestId, resolve);
+    if (!sendNodosPayload?.({ type: 'nodos.types', requestId, address })) {
+      pendingNodosTypes.delete(requestId);
+      resolve({
+        ok: false,
+        message: "OGraf Studio's server is not connected; start it to reach Nodos.",
+      });
+    }
+  });
+}
+
+function settleNodosSends(result: NodosSendResult): void {
+  for (const settle of pendingNodosSends.values()) settle(result);
+  pendingNodosSends.clear();
+  for (const settle of pendingNodosTypes.values()) settle({ ok: false, message: result.message });
+  pendingNodosTypes.clear();
+}
 type ProposalCapture = (
   request: AgentCaptureRequest,
   isCurrent: () => boolean,
@@ -184,18 +286,61 @@ export function sendAgentChat(
   references: AgentLayerReference[] = [],
   areaReferences: AgentAreaReference[] = [],
 ): void {
-  if (!sendChatPayload || !text.trim()) return;
-  const turnId = crypto.randomUUID();
+  const promptText = [text, ...areaReferences.map((area) => area.instruction ?? '')]
+    .filter((part) => part.trim())
+    .join('\n\n');
+  const messageText =
+    text.trim() ||
+    (areaReferences.length ? 'Apply the instructions for the attached numbered areas.' : '');
+  if (!sendChatPayload || !messageText) return;
+  const turnId = randomUuid();
   const selection = useSelectionStore.getState();
   const timeline = useTimelineStore.getState();
   const activity = useAgentBridgeStatus.getState().activity;
-  const projectId = useProjectStore.getState().project.id;
+  const target = currentAuthoringPromptTarget();
   const referencedLayerIds = references.map((reference) => reference.layerId);
+  if (
+    !sendChatPayload({
+      type: 'chat.send',
+      turnId,
+      sessionId: `editor:${target.projectId}`,
+      text: messageText,
+      authoringPromptText: promptText,
+      contextPreferences: normalizeAssistantContextPreferences(
+        useWorkspaceStore.getState().editorPreferences.assistantContext,
+      ),
+      ...(areaReferences.length ? { areaReferences } : {}),
+      ambient: {
+        selection: {
+          layerIds: areaReferences.length
+            ? []
+            : referencedLayerIds.length
+              ? referencedLayerIds
+              : selection.selectedLayerIds,
+          primaryLayerId: areaReferences.length
+            ? null
+            : (referencedLayerIds[0] ?? selection.selectedLayerId),
+        },
+        ...(references.length ? { references } : {}),
+        frame: timeline.currentFrame,
+        viewport: {
+          width: window.innerWidth,
+          height: window.innerHeight,
+          zoom: Number(
+            document.querySelector<HTMLElement>('.canvas-stage-viewport')?.dataset.ografZoom ?? 1,
+          ),
+        },
+        recentEdits: activity && activity !== 'Agent connected' ? [activity] : [],
+      },
+    })
+  )
+    return;
+  pendingPrompt = { turnId, target };
   useAgentChatStore.getState().addEntry({
     id: `user-${turnId}`,
     turnId,
     kind: 'user',
-    text: text.trim(),
+    text: messageText,
     ...(areaReferences.length
       ? {
           areaSummaries: areaReferences.map((area, index) => ({
@@ -211,6 +356,7 @@ export function sendAgentChat(
     activeTurnId: turnId,
     pendingAssistantText: '',
     activeTurnStartedAt: Date.now(),
+    context: null,
     progress: {
       phase: 'sending',
       message: 'Sending request to the model',
@@ -218,40 +364,18 @@ export function sendAgentChat(
       updatedAt: Date.now(),
     },
   });
-  sendChatPayload({
-    type: 'chat.send',
-    turnId,
-    sessionId: `editor:${projectId}`,
-    text: text.trim(),
-    ...(areaReferences.length ? { areaReferences } : {}),
-    ambient: {
-      selection: {
-        layerIds: areaReferences.length
-          ? []
-          : referencedLayerIds.length
-            ? referencedLayerIds
-            : selection.selectedLayerIds,
-        primaryLayerId: areaReferences.length
-          ? null
-          : (referencedLayerIds[0] ?? selection.selectedLayerId),
-      },
-      ...(references.length ? { references } : {}),
-      frame: timeline.currentFrame,
-      viewport: {
-        width: window.innerWidth,
-        height: window.innerHeight,
-        zoom: Number(
-          document.querySelector<HTMLElement>('.canvas-stage-viewport')?.dataset.ografZoom ?? 1,
-        ),
-      },
-      recentEdits: activity && activity !== 'Agent connected' ? [activity] : [],
-    },
-  });
 }
 
 export function cancelAgentChat(): void {
   const turnId = useAgentChatStore.getState().activeTurnId;
   if (turnId) sendChatPayload?.({ type: 'chat.cancel', turnId });
+}
+
+/** Context reports are auxiliary status, never chat instructions or replacement progress. */
+export function updateAgentChatContext(message: ChatContextReport): void {
+  const chat = useAgentChatStore.getState();
+  if (chat.activeTurnId !== message.turnId) return;
+  chat.setState({ context: message });
 }
 
 export function setAgentChatExclusive(enabled: boolean): void {
@@ -325,6 +449,25 @@ export function finishAgentChatTurn(
 }
 
 type BridgeMessage =
+  | { type: 'nodos.result'; requestId: string; ok: boolean; message: string }
+  | ({ type: 'nodos.types.result'; requestId: string } & NodosTypesResult)
+  | ({ type: 'nodos.types.changed'; address: string } & NodosTypeList)
+  | {
+      type: 'playout.request';
+      requestId: string;
+      expiresAt: number;
+      request: LivePlayoutRequest;
+    }
+  | {
+      type: 'template-set.request';
+      requestId: string;
+      expiresAt: number;
+      request:
+        | Parameters<typeof handleTemplateSetRequest>[0]
+        | TemplateSetArchiveRequest
+        | CoordinatedExportRequest
+        | TemplateTransferRequest;
+    }
   | { type: 'editor.ack'; revision: number }
   | { type: 'editor.error'; message: string }
   | { type: 'heartbeat.request'; requestId: string }
@@ -333,12 +476,14 @@ type BridgeMessage =
       revision: number;
       project: Project;
       source: string;
+      documentContext?: 'standalone';
       reason?: string;
       summary?: { operationCount?: number; operationTypes?: string[] };
     }
   | { type: 'certification.request'; requestId: string; artifacts: ExportArtifacts }
   | { type: 'capture.request'; requestId: string; request: AgentCaptureRequest }
   | { type: 'strip.request'; requestId: string; request: AgentStripRequest }
+  | { type: 'video.request'; requestId: string; request: AgentVideoRequest }
   | { type: 'measure-text.request'; requestId: string; request: AgentMeasureTextRequest }
   | { type: 'proposal.present'; proposal: AgentAuthoringProposal }
   | {
@@ -356,7 +501,16 @@ type BridgeMessage =
       message?: string;
     }
   | { type: 'chat.external'; active: boolean }
-  | { type: 'chat.turn.start'; turnId: string }
+  | {
+      type: 'chat.turn.start';
+      turnId: string;
+      authoringPrompt?: {
+        projectId: string;
+        prompt: NonNullable<Project['authoringPrompts']>[number];
+        revision: number;
+      };
+    }
+  | ChatContextReport
   | {
       type: 'chat.progress';
       turnId: string;
@@ -408,11 +562,52 @@ export function useAgentBridge(): void {
     proposalCapture = queuedProposalCapture;
     const status = useAgentBridgeStatus.getState().setStatus;
 
-    const send = (payload: unknown) => {
-      if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(payload));
+    const send = (payload: unknown): boolean => {
+      if (socket?.readyState !== WebSocket.OPEN) return false;
+      socket.send(JSON.stringify(payload));
+      return true;
+    };
+    const editorSetContext = () => {
+      const { projectSet, activeTemplateId } = useProjectSetStore.getState();
+      const active = projectSet?.templates.find((template) => template.id === activeTemplateId);
+      if (!projectSet || !active) return { componentGraphContext: null };
+      return {
+        componentGraphContext: createComponentGraphContext(
+          active.project.id,
+          projectSet.templates.map((template) => template.id),
+          projectSet.transitionLogic,
+          componentLibraryFromTemplates(projectSet),
+        ),
+        nodosTextureSlotLabels: projectSet.nodosTextureSlotLabels,
+      };
+    };
+    const unsubscribeGraph = useProjectSetStore.subscribe((state, previous) => {
+      if (
+        state.projectSet === previous.projectSet &&
+        state.activeTemplateId === previous.activeTemplateId
+      )
+        return;
+      send({ type: 'editor.component-graph', ...editorSetContext() });
+    });
+    const syncProject = () => {
+      window.clearTimeout(syncTimer);
+      syncTimer = undefined;
+      send({
+        type: 'editor.project',
+        project: useProjectStore.getState().project,
+        ...editorSetContext(),
+        reason: 'UI edit',
+      });
+    };
+    const sendChat = (payload: { type: string; [key: string]: unknown }) => {
+      if (socket?.readyState !== WebSocket.OPEN || replaced) return false;
+      // The next turn must target the template and edits already visible to the user.
+      if (payload.type === 'chat.send' && syncTimer !== undefined) syncProject();
+      return send(payload);
     };
     sendProposalDecision = send;
-    sendChatPayload = send;
+    sendChatPayload = sendChat;
+    sendNodosPayload = send;
 
     const unsubscribe = useProjectStore.subscribe((state, previous) => {
       if (state.project === previous.project || applyingRemote) return;
@@ -423,14 +618,7 @@ export function useAgentBridge(): void {
         useAgentChatStore.getState().setState({ projectUsage: readProjectUsage(state.project.id) });
       }
       window.clearTimeout(syncTimer);
-      syncTimer = window.setTimeout(() => {
-        syncTimer = undefined;
-        send({
-          type: 'editor.project',
-          project: useProjectStore.getState().project,
-          reason: 'UI edit',
-        });
-      }, 150);
+      syncTimer = window.setTimeout(syncProject, 150);
     });
 
     const connect = () => {
@@ -446,13 +634,39 @@ export function useAgentBridge(): void {
           return;
         }
         status({ connected: true, authoritative: true, activity: 'Agent connected' });
-        send({ type: 'editor.hello', project: useProjectStore.getState().project });
+        send({
+          type: 'editor.hello',
+          project: useProjectStore.getState().project,
+          ...editorSetContext(),
+          capabilities: [
+            'template-sets-v1',
+            TEMPLATE_TRANSFER_CAPABILITY,
+            'playout-v1',
+            'component-graph-v1',
+          ],
+        });
       });
       socket.addEventListener('message', async (event) => {
         let message: BridgeMessage;
         try {
           message = JSON.parse(String(event.data)) as BridgeMessage;
         } catch {
+          return;
+        }
+        if (message.type === 'nodos.result') {
+          pendingNodosSends.get(message.requestId)?.({ ok: message.ok, message: message.message });
+          pendingNodosSends.delete(message.requestId);
+          return;
+        }
+        if (message.type === 'nodos.types.changed') {
+          const { type: _type, address, ...types } = message;
+          setNodosTypes(types, address);
+          return;
+        }
+        if (message.type === 'nodos.types.result') {
+          const { type: _type, requestId, ...result } = message;
+          pendingNodosTypes.get(requestId)?.(result as NodosTypesResult);
+          pendingNodosTypes.delete(requestId);
           return;
         }
         if (message.type === 'editor.ack') {
@@ -496,7 +710,26 @@ export function useAgentBridge(): void {
           useAgentChatStore.getState().setState({ externalAgentActive: message.active });
           return;
         }
+        if (message.type === 'chat.context') {
+          updateAgentChatContext(message);
+          return;
+        }
         if (message.type === 'chat.turn.start') {
+          if (pendingPrompt?.turnId === message.turnId) {
+            const { target } = pendingPrompt;
+            pendingPrompt = null;
+            const accepted = message.authoringPrompt;
+            if (accepted?.projectId === target.projectId) {
+              applyingRemote = true;
+              try {
+                recordAuthoringPrompts(target, [accepted.prompt]);
+              } finally {
+                applyingRemote = false;
+              }
+              const revision = useAgentBridgeStatus.getState().revision ?? -1;
+              if (accepted.revision > revision) status({ revision: accepted.revision });
+            }
+          }
           const chat = useAgentChatStore.getState();
           chat.setState({
             activeTurnId: message.turnId,
@@ -525,6 +758,7 @@ export function useAgentBridge(): void {
           return;
         }
         if (message.type === 'chat.error') {
+          if (pendingPrompt?.turnId === message.turnId) pendingPrompt = null;
           const chat = useAgentChatStore.getState();
           chat.setState({
             activeTurnId: null,
@@ -546,10 +780,7 @@ export function useAgentBridge(): void {
           return;
         }
         if (message.type === 'heartbeat.request') {
-          window.setTimeout(
-            () => send({ type: 'heartbeat.result', requestId: message.requestId }),
-            0,
-          );
+          send({ type: 'heartbeat.result', requestId: message.requestId });
           return;
         }
         if (message.type === 'project.replace') {
@@ -564,6 +795,18 @@ export function useAgentBridge(): void {
           applyingRemote = true;
           try {
             applyRemoteProjectUpdate(message.project, message);
+          } catch (cause) {
+            const detail = cause instanceof Error ? cause.message : String(cause);
+            status({ activity: `Update rejected: ${detail}` });
+            // A legacy or stale host must not leave Studio blank or with an invalid set.
+            // Echo the last valid source so both peers converge after the rejected update.
+            send({
+              type: 'editor.project',
+              project: useProjectStore.getState().project,
+              ...editorSetContext(),
+              reason: `Rejected unsafe editor update: ${detail}`,
+            });
+            return;
           } finally {
             applyingRemote = false;
           }
@@ -658,6 +901,104 @@ export function useAgentBridge(): void {
             });
           return;
         }
+        if (message.type === 'playout.request') {
+          // Admission is immediate: Clear must not wait behind captures, preparation or transitions.
+          const requestSocket = event.currentTarget as WebSocket;
+          try {
+            if (stopped || replaced || requestSocket !== socket)
+              throw new Error('This Studio connection is no longer authoritative.');
+            if (!Number.isFinite(message.expiresAt) || Date.now() >= message.expiresAt)
+              throw new Error('Live playout request expired before admission; no change was made.');
+            const result = await (message.request.target === 'preview'
+              ? handlePreviewPlayoutRequest(message.request)
+              : handleLivePlayoutRequest(message.request));
+            if (requestSocket.readyState === WebSocket.OPEN)
+              requestSocket.send(
+                JSON.stringify({ type: 'playout.result', requestId: message.requestId, result }),
+              );
+            if (message.request.action === 'command')
+              status({
+                activity:
+                  message.request.target === 'preview'
+                    ? 'Preview data update admitted'
+                    : 'Live playout command admitted',
+              });
+          } catch (cause) {
+            if (requestSocket.readyState === WebSocket.OPEN)
+              requestSocket.send(
+                JSON.stringify({
+                  type: 'playout.result',
+                  requestId: message.requestId,
+                  error: cause instanceof Error ? cause.message : String(cause),
+                }),
+              );
+          }
+          return;
+        }
+        if (message.type === 'template-set.request') {
+          browserWorkQueue = browserWorkQueue
+            .catch(() => undefined)
+            .then(async () => {
+              try {
+                if (Date.now() >= message.expiresAt)
+                  throw new Error(
+                    'Template-set request expired before execution; no change was made.',
+                  );
+                if (isTemplateTransferRequest(message.request)) {
+                  const { result, captures } = await handleTemplateTransferRequest(
+                    message.request,
+                    { expiresAt: message.expiresAt },
+                  );
+                  send({
+                    type: 'template-set.result',
+                    requestId: message.requestId,
+                    result,
+                    ...(captures ? { captures } : {}),
+                    ...(message.request.action === 'transfer-commit'
+                      ? {
+                          project: useProjectStore.getState().project,
+                          ...editorSetContext(),
+                        }
+                      : {}),
+                  });
+                  status({ activity: 'Template transfer request completed' });
+                  return;
+                }
+                const result =
+                  message.request.action === 'archive'
+                    ? await archiveTemplateSetForBridge(message.request, {
+                        expiresAt: message.expiresAt,
+                        onProgress: (message) =>
+                          status({ activity: `Saving template set: ${message}` }),
+                      })
+                    : message.request.action === 'export-coordinated'
+                      ? await exportCoordinatedSetForBridge(message.request, {
+                          expiresAt: message.expiresAt,
+                          onProgress: (message) => status({ activity: message }),
+                        })
+                      : handleTemplateSetRequest(message.request);
+                send({
+                  type: 'template-set.result',
+                  requestId: message.requestId,
+                  result,
+                  ...(message.request.action === 'command'
+                    ? {
+                        project: useProjectStore.getState().project,
+                        ...editorSetContext(),
+                      }
+                    : {}),
+                });
+                status({ activity: 'Template-set request completed' });
+              } catch (cause) {
+                send({
+                  type: 'template-set.result',
+                  requestId: message.requestId,
+                  error: cause instanceof Error ? cause.message : String(cause),
+                });
+              }
+            });
+          return;
+        }
         if (message.type === 'capture.request') {
           browserWorkQueue = browserWorkQueue
             .catch(() => undefined)
@@ -692,6 +1033,35 @@ export function useAgentBridge(): void {
             });
           return;
         }
+        if (message.type === 'video.request') {
+          browserWorkQueue = browserWorkQueue
+            .catch(() => undefined)
+            .then(async () => {
+              status({ activity: 'Agent requested a video export…' });
+              const { requestId } = message;
+              let reported = 0;
+              try {
+                const result = await exportAgentVideo(
+                  message.request,
+                  new AbortController().signal,
+                  (frame, frames) => {
+                    // Often enough to show the export is alive, without a message a frame.
+                    if (performance.now() - reported < 500) return;
+                    reported = performance.now();
+                    send({ type: 'video.progress', requestId, frame, frames });
+                    status({ activity: `Agent video export: frame ${frame} of ${frames}` });
+                  },
+                );
+                send({ type: 'video.result', requestId, result });
+                status({ activity: 'Agent video export ready' });
+              } catch (error) {
+                const detail = error instanceof Error ? error.message : String(error);
+                send({ type: 'video.result', requestId, error: detail });
+                status({ activity: 'Agent video export failed' });
+              }
+            });
+          return;
+        }
         if (message.type === 'measure-text.request') {
           browserWorkQueue = browserWorkQueue
             .catch(() => undefined)
@@ -713,6 +1083,7 @@ export function useAgentBridge(): void {
         // React StrictMode intentionally mounts, cleans up, and remounts effects in development.
         // The disposed bridge must not overwrite the status of its replacement connection.
         if (stopped) return;
+        pendingPrompt = null;
         useAgentReviewStore
           .getState()
           .invalidate('Connection lost. Reconnect before reviewing this proposal.');
@@ -736,6 +1107,10 @@ export function useAgentBridge(): void {
             },
           });
         }
+        settleNodosSends({
+          ok: false,
+          message: "OGraf Studio's server disconnected before Nodos answered.",
+        });
         status({ connected: false, revision: null, activity: 'Agent bridge offline' });
         if (!replaced) reconnectTimer = window.setTimeout(connect, 3000);
       });
@@ -748,8 +1123,13 @@ export function useAgentBridge(): void {
       window.clearTimeout(reconnectTimer);
       window.clearTimeout(syncTimer);
       unsubscribe();
+      unsubscribeGraph();
       if (sendProposalDecision === send) sendProposalDecision = null;
-      if (sendChatPayload === send) sendChatPayload = null;
+      if (sendChatPayload === sendChat) {
+        sendChatPayload = null;
+        pendingPrompt = null;
+      }
+      if (sendNodosPayload === send) sendNodosPayload = null;
       if (proposalCapture === queuedProposalCapture) proposalCapture = directProposalCapture;
       socket?.close();
     };
