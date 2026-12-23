@@ -2073,24 +2073,26 @@ export function SingleTemplatePreviewExportPanel() {
                       Rendered
                     </option>
                   </select>
-                  <label
-                    className="preview-shared-live-toggle"
-                    title="Control the published session from this pane while in Live mode."
-                  >
-                    <input
-                      type="checkbox"
-                      aria-label="Shared Live"
-                      checked={sharedLiveEnabled}
-                      disabled={!sharedPlaybackAllowed}
-                      onChange={(event) => {
-                        setRequestedSharedPublication(
-                          event.target.checked ? availableSharedPublication : null,
-                        );
-                        if (!event.target.checked) setSharedEdits(null);
-                      }}
-                    />
-                    Shared Live
-                  </label>
+                  {!isEmbedBuild() && (
+                    <label
+                      className="preview-shared-live-toggle"
+                      title="Control the published session from this pane while in Live mode."
+                    >
+                      <input
+                        type="checkbox"
+                        aria-label="Shared Live"
+                        checked={sharedLiveEnabled}
+                        disabled={!sharedPlaybackAllowed}
+                        onChange={(event) => {
+                          setRequestedSharedPublication(
+                            event.target.checked ? availableSharedPublication : null,
+                          );
+                          if (!event.target.checked) setSharedEdits(null);
+                        }}
+                      />
+                      Shared Live
+                    </label>
+                  )}
                   <button
                     type="button"
                     onClick={() => handlePlayAction({ delta: -1 })}
