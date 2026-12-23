@@ -8,7 +8,7 @@ import {
 import { certifyProject } from './ografCompatibility';
 import JSZip from 'jszip';
 import type { ProjectSetDocument, ProjectSetArchiveProgress } from './projectSet';
-import { studioIndexedDb } from '../host/embedBuild';
+import { isEmbedBuild, studioIndexedDb } from '../host/embedBuild';
 import { associateRecentDocument, rememberRecentDocument } from './recentDocuments';
 import { createProjectSetArchiveTask } from './projectSetArchiveTask';
 import {
@@ -137,6 +137,7 @@ function validProjectSetAutosave(value: unknown): value is ProjectSetAutosave {
 export async function saveProjectSetAutosave(session: ProjectSetAutosaveInput): Promise<boolean> {
   const record: ProjectSetAutosave = { version: 1, ...session };
   if (!validProjectSetAutosave(record)) return false;
+  if (isEmbedBuild()) return true; // no recovery copy: without IndexedDB it would go to localStorage
   // Retain the previous recovery record while the new transaction is pending.
   const isCurrent = beginProjectSetAutosaveOperation();
   try {
@@ -199,6 +200,7 @@ export async function loadProjectSetAutosave(): Promise<ProjectSetAutosave | nul
 }
 
 export async function clearProjectSetAutosave(): Promise<void> {
+  if (isEmbedBuild()) return;
   try {
     // A new marker lets a save in another tab detect a later intentional clear.
     localStorage.setItem(

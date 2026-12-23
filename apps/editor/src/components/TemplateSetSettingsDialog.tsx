@@ -242,7 +242,7 @@ function TemplateSetSettingsDialog() {
         name,
         pages: SETTINGS_PAGES[itemScope].filter(
           (page) =>
-            (page.id !== 'network' || !isEmbedBuild()) &&
+            ((page.id !== 'network' && page.id !== 'nodos') || !isEmbedBuild()) &&
             (matchScope || `${page.label} ${page.keywords}`.toLocaleLowerCase().includes(query)),
         ),
       };

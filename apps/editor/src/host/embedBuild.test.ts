@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createComposition, createLayerOfKind } from '@ograf-editor/scene-model';
+import { createComposition, createLayerOfKind, createProject } from '@ograf-editor/scene-model';
 import { resolveExportFonts } from '@ograf-editor/codegen';
 
 vi.mock('@ograf-editor/ograf-runtime/dist/graphic-runtime.js?raw', () => ({ default: '' }));
@@ -36,6 +36,19 @@ describe('embed build', () => {
     await expect(useRendererPluginSettingsStore.getState().install({} as never)).rejects.toThrow(
       /included plugins/,
     );
+  });
+
+  it('keeps no recovery copy of a template set', async () => {
+    const setItem = vi.fn();
+    vi.stubGlobal('localStorage', { getItem: () => null, setItem, removeItem: vi.fn() });
+    const { createProjectSet } = await import('../state/projectSet');
+    const { clearProjectSetAutosave, saveProjectSetAutosave } = await import('../state/fileIO');
+    const projectSet = createProjectSet('Set', createProject());
+    const activeTemplateId = projectSet.templates[0]!.id;
+    expect(await saveProjectSetAutosave({ projectSet, activeTemplateId })).toBe(true);
+    await clearProjectSetAutosave();
+    expect(setItem).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
   });
 
   it('lists the shipped examples without asking the examples repository', async () => {

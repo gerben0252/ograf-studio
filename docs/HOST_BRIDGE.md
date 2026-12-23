@@ -30,7 +30,7 @@ The page that embeds Studio owns the documents and decides what may be contacted
 itself, other than for the files of its own folder, and keeps no document, media or plugin in the
 browser:
 
-- no MCP agent bridge, no shared playout and no **Network** page in the settings;
+- no MCP agent bridge, no shared playout and no **Network** and **Nodos** pages in the settings;
 - no **Connections** in the Data panel and no JSON address in the rundown: data comes from the host
   or is typed;
 - no fonts downloaded at export. A font family the project has no file for is reported as a warning;
@@ -38,10 +38,14 @@ browser:
 - the example templates that ship with Studio, without the online catalog;
 - the included plugins, without installing others;
 - no browser database: no recent documents, no template-set recovery copy, no stored preview
-  backgrounds. Interface preferences (panel sizes, collapsed sections) stay in `localStorage`.
+  backgrounds. Interface preferences (panel layout and workspaces, recent colours, backdrop) stay in
+  `localStorage`. Opened outside a host, Studio also keeps its autosave of the project there.
 
 An image, video or audio address that is written in a project is still loaded from that address, and
-**Open from URL** still opens the address a user types. Limit both with a Content-Security-Policy.
+**Open from URL** still opens the address a user types. The **Big Buck Bunny** backdrop is a video from
+`cdn.jsdelivr.net`, loaded when a user picks it. Limit all three with a Content-Security-Policy.
+Studio asks for the camera (**Webcam** backdrop) and for window placement (**Choose display…**) only
+when a user clicks for it; a `Permissions-Policy` or the frame's `allow` decides whether it gets them.
 
 ## Activation and trust
 
