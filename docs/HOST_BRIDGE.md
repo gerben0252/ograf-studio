@@ -16,10 +16,32 @@ OGRAF_EMBED_OUT_DIR=/path/to/site/studio npm run build:embed
 ```
 
 `build:embed` runs Vite with `--mode embed`: relative asset URLs (`base: './'`, so the output works
-from any sub-path) and `.env.embed`, which sets `VITE_OGRAF_AGENT_BRIDGE_URL=off` so the static
-build never tries to reach the optional MCP server. The output is plain static files. Serve the
+from any sub-path) and `.env.embed` (see [What the embed build leaves
+out](#what-the-embed-build-leaves-out)). The build needs [Bun](https://bun.sh/) on the path besides
+Node, because it packs the included plugins first. The output is plain static files. Serve the
 folder over HTTP(S) (not `file://`) and request the directory with a trailing slash or as
-`studio/index.html`.
+`studio/index.html`. Studio loads parts of itself when they are first needed, so serve every file of
+the folder: `assets/`, `bundled-plugins/` and `explorer/` among them.
+
+## What the embed build leaves out
+
+The page that embeds Studio owns the documents and decides what may be contacted. `.env.embed` sets
+`VITE_OGRAF_AGENT_BRIDGE_URL=off` and `VITE_OGRAF_EMBED=1`; with them Studio opens no connection by
+itself, other than for the files of its own folder, and keeps no document, media or plugin in the
+browser:
+
+- no MCP agent bridge, no shared playout and no **Network** page in the settings;
+- no **Connections** in the Data panel and no JSON address in the rundown: data comes from the host
+  or is typed;
+- no fonts downloaded at export. A font family the project has no file for is reported as a warning;
+  add the file under **Resources** to have it in the package;
+- the example templates that ship with Studio, without the online catalog;
+- the included plugins, without installing others;
+- no browser database: no recent documents, no template-set recovery copy, no stored preview
+  backgrounds. Interface preferences (panel sizes, collapsed sections) stay in `localStorage`.
+
+An image, video or audio address that is written in a project is still loaded from that address, and
+**Open from URL** still opens the address a user types. Limit both with a Content-Security-Policy.
 
 ## Activation and trust
 
@@ -43,6 +65,10 @@ the `type` starts with `ograf-host:`.
 In host mode Studio does not read or write its `localStorage` autosave: it starts with a blank
 project instead of restoring a document from an earlier session, and autosaves go to the host.
 
+In host mode Studio holds one template at a time. A template set (`.ogset`) has no message in this
+protocol, so opening or creating one is refused, and the **Templates** and **Transitions** panels say
+so.
+
 Serve Studio from the same origin as the host where possible. When the host is cross-origin,
 Chromium throttles Studio's off-screen certification frame, so the OGraf lifecycle checks run by
 an explicit save and by `export` can time out (`compatibility.valid: false`, export blocked).
@@ -56,11 +82,11 @@ echoes it in the matching reply.
 
 | `type`                    | When                                                                       | Fields                                                                                                                                                                                |
 | ------------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ograf-host:ready`        | Once at startup                                                            | `version: 1`, `capabilities: string[]`                                                                                                                                                |
+| `ograf-host:ready`        | Once, when the editor is up and its included plugins are loaded            | `version: 1`, `capabilities: string[]`                                                                                                                                                |
 | `ograf-host:opened`       | Reply to `open`                                                            | `requestId`, `ok`, `name`, `projectId`, `mode` (`project` \| `embedded-project` \| `compiled-descriptor` \| `manifest-only`), `frame`, `warnings[]`, `error?`                         |
 | `ograf-host:save`         | Explicit save (Save button, Ctrl/Cmd+S, `save-request`) and autosave       | `requestId?`, `reason` (`save` \| `autosave`), `ok`, `name`, `projectId`, `project` (the `.ogs` text), `thumbnail` (PNG data URL or `null`), `compatibility?`, `warnings[]`, `error?` |
 | `ograf-host:dirty`        | Whenever the unsaved state flips                                           | `dirty: boolean`                                                                                                                                                                      |
-| `ograf-host:exported`     | Reply to `export`                                                          | `requestId`, `ok`, `name`, `profile`, `manifestPath`, `files`, `compatibility`, `error?`                                                                                              |
+| `ograf-host:exported`     | Reply to `export`                                                          | `requestId`, `ok`, `name`, `profile`, `manifestPath`, `files`, `compatibility`, `warnings[]`, `error?`                                                                                |
 | `ograf-host:fields`       | After every successful `open`, and when the data schema or bindings change | `fields: [{ key, path?, type, title, required, bound, default? }]` (see [Live preview data](#live-preview-data))                                                                      |
 | `ograf-host:data-applied` | Reply to `data`                                                            | `requestId?`, `ok`, `keys: string[]`, `unknown: string[]`, `error?`                                                                                                                   |
 
@@ -85,7 +111,7 @@ Capabilities are additive; check for one before using the messages it names.
 | `ograf-host:save-request` | `requestId?` — forces an explicit save; Studio answers with `ograf-host:save`                                                                                                 |
 | `ograf-host:export`       | `requestId?`, `profile?` (`dual` default, `realtime`, `non-realtime`), `compositionId?` (main composition by default)                                                         |
 | `ograf-host:data`         | `requestId?`, `data` (object, or `null` to clear) — live preview values for the canvas (see [Live preview data](#live-preview-data))                                          |
-| `ograf-host:layout`       | `compact: boolean` — `true` hides Studio's **Open**, **Open URL** and **Import OGraf** menubar items                                                                          |
+| `ograf-host:layout`       | `compact: boolean` — `true` hides **Open**, **Open from URL**, **Recent** and **Import OGraf** in Studio's **File** menu                                                      |
 
 - `open` replaces the current document without a confirmation prompt and resets undo history.
   `name`, when given, replaces the project's name.
@@ -103,7 +129,8 @@ Capabilities are additive; check for one before using the messages it names.
 - `export` replies with the package as files: the manifest (`manifestPath`, named
   `<project id>.ograf.json`) and `main.js` as strings, binary resources (images, fonts, the
   `<id>_thumb.png` thumbnail) as `ArrayBuffer`s. It uses Studio's exporter and certification gate;
-  a failing gate replies `ok: false` with the errors. No ZIP is involved.
+  a failing gate replies `ok: false` with the errors. `warnings` names the fonts that are not in the
+  package. No ZIP is involved.
 
 ## Live preview data
 
@@ -142,6 +169,8 @@ studio.postMessage(
   that changes no field the project has is ignored.
 - **Scope.** Keys are matched to data fields by `key` in every composition; `keys` and `unknown` in
   the reply and the `fields` list describe the main composition (the one that is exported).
+- **Internal fields.** A field with `exposeToOgraf: false` keeps its own value here, as it does on
+  air. It is not in `fields`, and a message that names it gets it back in `unknown`.
 - **Lifetime.** The override survives `open`: it is re-applied to the newly opened project's fields,
   so switching templates does not flash defaults. It also follows schema edits (a renamed field
   key picks the matching value up). Clear it with `data: null`.
@@ -152,9 +181,9 @@ studio.postMessage(
 
 `ograf-host:data-applied` reports, for the top-level keys of **that** message:
 
-- `keys`: keys the project has a field for **and** binds on at least one layer (or a runtime
-  collection);
-- `unknown`: keys the project has no data field for. Keys that have a field nobody binds are in
+- `keys`: keys the project has a field for **and** uses in at least one layer binding, visual rule,
+  modifier, function or runtime collection;
+- `unknown`: keys the project has no data field for, or only an internal one. Keys that have a field nobody binds are in
   neither list (they are still applied, e.g. to the Data panel and the preview harness).
 
 `ograf-host:fields` describes the main composition's data schema so a host can show a field→value
@@ -179,7 +208,8 @@ the Data panel's fields or the layer bindings change in a way that alters the li
   from the data root) and per property of an array's object items (`[]` marks the item).
 - `type` is the Studio field type (`text`, `integer`, `number`, `boolean`, `color`, `select`,
   `image-url`, `object`, `array`, …); `title` is the field label, or the key when it has none.
-- `bound` is true when a layer binding reads that path, a part of it, or the object containing it.
+- `bound` is true when a layer binding reads that path, a part of it, or the object containing it. A
+  visual rule, modifier, function or runtime collection that reads a field makes all of it `bound`.
 - `default` is the stored default for that path, when there is one.
 
 ## Minimal host
