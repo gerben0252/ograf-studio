@@ -141,7 +141,7 @@ Capabilities are additive; check for one before using the messages it names.
   marker, the "on air" frame where animate-in graphics are visible (frame 0 when the main
   composition has no Step); `"start"` is frame 0; a number is a frame, clamped to the composition.
   An invalid `seek` fails the `open` before anything is replaced. The reply's `frame` is where the
-  playhead landed.
+  playhead landed. Studio's **Design** view always draws the first Step, wherever the playhead is.
 - `readOnly: true` stops autosaves and makes explicit saves reply `ok: false`. Editing inside
   Studio is not locked.
 - `export` replies with the package as files: the manifest (`manifestPath`, named
@@ -180,6 +180,8 @@ studio.postMessage(
   same design-time layer a user edits by hand. They never change the fields' stored defaults or any
   layer, so they do not mark the project dirty, do not trigger an autosave, are not in an explicit
   save, an export or the thumbnail, and do not create undo entries.
+  A text bound to a field the host sends cannot be edited on the canvas until the host clears the
+  data; its default can be changed in the Data panel.
 - **Merge.** Like OGraf `updateAction`: messages merge by top-level key into the active override;
   a nested object replaces that key's previous object whole, so always send each top-level object
   complete. A key whose value is `undefined` is removed from the override.

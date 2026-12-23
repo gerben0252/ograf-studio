@@ -1,4 +1,5 @@
 import type { FieldDefinition, Layer } from '@ograf-editor/scene-model';
+import { useTestDataStore } from '../state/testDataStore';
 
 export type InlineTextEditTarget =
   { type: 'authored' } | { type: 'bound'; fieldId: string; label: string };
@@ -18,7 +19,14 @@ export function inlineTextEditTarget(
   if (!binding) return { type: 'authored' };
   const field = fields.find((candidate) => candidate.id === binding.fieldId);
   if (!field) return { type: 'authored' };
+  // The canvas shows the host's live value: editing that would store it as the template's default.
+  if (Object.hasOwn(useTestDataStore.getState().hostValues ?? {}, field.id)) return null;
   return { type: 'bound', fieldId: field.id, label: field.label || field.key };
+}
+
+/** Put a text that is being typed on the canvas into the project, as leaving the text does. */
+export function commitInlineTextEdit(): void {
+  document.querySelector<HTMLElement>('[data-inline-text-editor]')?.blur();
 }
 
 export function inlineTextValue(element: HTMLElement): string {

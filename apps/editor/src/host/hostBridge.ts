@@ -19,6 +19,7 @@ import { parseProjectSource } from '../state/fileIO';
 import { importOgrafFiles } from '../state/importOgraf';
 import { buildCertifiedProjectArtifacts } from '../state/exportPackage';
 import { certifyProject } from '../state/ografCompatibility';
+import { commitInlineTextEdit } from '../canvas/inlineTextEditing';
 import { hostBridgeConfig, type HostBridgeConfig } from './hostBridgeConfig';
 import { parseHostOpenSeek, resolveHostOpenFrame } from './hostOpenSeek';
 import {
@@ -117,6 +118,7 @@ export function startHostBridge(config: HostBridgeConfig): () => void {
   let loading = false;
   let baseline: Project = useProjectStore.getState().project;
   let lastSent: Project = baseline;
+  let openCount = 0;
   let dirty = false;
   let readOnly = false;
   let autosaveTimer: number | undefined;
@@ -142,11 +144,13 @@ export function startHostBridge(config: HostBridgeConfig): () => void {
     return result;
   };
 
-  const save = (reason: SaveReason, requestId?: unknown) =>
-    serialize(async () => {
+  const save = (reason: SaveReason, requestId?: unknown) => {
+    if (reason === 'save') commitInlineTextEdit();
+    return serialize(async () => {
       if (disposed) return;
       if (reason === 'save') window.clearTimeout(autosaveTimer);
       const project = useProjectStore.getState().project;
+      const opened = openCount;
       if (readOnly) {
         post({
           type: `${HOST_MESSAGE_PREFIX}save`,
@@ -176,8 +180,11 @@ export function startHostBridge(config: HostBridgeConfig): () => void {
         }
       }
       if (disposed) return;
-      lastSent = project;
-      if (reason === 'save') baseline = project;
+      // The host may have opened another document meanwhile; that one keeps its own baseline.
+      if (opened === openCount) {
+        lastSent = project;
+        if (reason === 'save') baseline = project;
+      }
       post({
         type: `${HOST_MESSAGE_PREFIX}save`,
         requestId,
@@ -193,6 +200,7 @@ export function startHostBridge(config: HostBridgeConfig): () => void {
       hostState({ saving: false });
       setDirty(useProjectStore.getState().project !== baseline);
     }).finally(() => hostState({ saving: false }));
+  };
 
   const scheduleAutosave = () => {
     window.clearTimeout(autosaveTimer);
@@ -209,9 +217,13 @@ export function startHostBridge(config: HostBridgeConfig): () => void {
     const signature = JSON.stringify(values);
     if (signature === lastHostValues) return;
     lastHostValues = signature;
+    const store = useTestDataStore.getState();
+    // A text being typed belongs to the template; keep it before the host's value takes its place.
+    if (Object.keys(values ?? {}).some((id) => !Object.hasOwn(store.hostValues ?? {}, id)))
+      commitInlineTextEdit();
     // The visual rules of the composition on the canvas run on the new values.
     const composition = getActiveComposition(project, activeCompositionId);
-    useTestDataStore.getState().setHostValues(values, composition.layers, composition.dataFields);
+    store.setHostValues(values, composition.layers, composition.dataFields);
   };
 
   const postFields = (force = false) => {
@@ -296,6 +308,7 @@ export function startHostBridge(config: HostBridgeConfig): () => void {
       resetHistory();
       useSelectionStore.getState().select(null);
       baseline = lastSent = useProjectStore.getState().project;
+      openCount += 1;
       // Frame 0 is usually before anything animates in; the Stage picks this playhead up when it
       // rebuilds the timeline for the new composition.
       const { activeCompositionId } = useProjectStore.getState();
@@ -316,7 +329,10 @@ export function startHostBridge(config: HostBridgeConfig): () => void {
         frame,
         warnings,
       });
-      applyHostValues(); // keep live host data on the new document's fields
+      // Keep live host data on the new document's fields, as its first values.
+      useTestDataStore.getState().setHostValues(null);
+      lastHostValues = 'null';
+      applyHostValues();
       postFields(true);
     } catch (error) {
       post({
@@ -328,8 +344,9 @@ export function startHostBridge(config: HostBridgeConfig): () => void {
     }
   };
 
-  const exportPackage = (message: HostRequest) =>
-    serialize(async () => {
+  const exportPackage = (message: HostRequest) => {
+    commitInlineTextEdit();
+    return serialize(async () => {
       const { requestId } = message;
       try {
         const project = useProjectStore.getState().project;
@@ -391,6 +408,7 @@ export function startHostBridge(config: HostBridgeConfig): () => void {
         });
       }
     });
+  };
 
   const onMessage = (event: MessageEvent) => {
     if (event.source !== target || event.origin !== config.allowedOrigin) return;
@@ -434,7 +452,8 @@ export function startHostBridge(config: HostBridgeConfig): () => void {
 
   activeSave = save;
   window.addEventListener('message', onMessage);
-  window.addEventListener('keydown', onKeyDown);
+  // Before Studio's dialogs and text editors, which keep key presses to themselves.
+  window.addEventListener('keydown', onKeyDown, true);
   post({
     type: `${HOST_MESSAGE_PREFIX}ready`,
     version: HOST_BRIDGE_VERSION,
@@ -449,7 +468,7 @@ export function startHostBridge(config: HostBridgeConfig): () => void {
     hostState({ liveData: false });
     unsubscribe();
     window.removeEventListener('message', onMessage);
-    window.removeEventListener('keydown', onKeyDown);
+    window.removeEventListener('keydown', onKeyDown, true);
     if (activeSave === save) activeSave = null;
   };
 }

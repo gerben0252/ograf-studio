@@ -81,6 +81,26 @@ describe('testDataStore visual-rule event state', () => {
     });
   });
 
+  it('fires on host updates, not on the first host values or on clearing them', () => {
+    const field = createFieldDefinition('integer', { defaultValue: 0 });
+    const layer = createRectangleLayer();
+    layer.visualRules = [
+      createLayerVisualRule({
+        fieldId: field.id,
+        operator: 'changed',
+        actions: [{ type: 'property', targetProperty: 'fill', value: '#00ff00' }],
+      }),
+    ];
+    const host = (values: Record<string, number> | null) => {
+      useTestDataStore.getState().setHostValues(values, [layer], [field]);
+      return useTestDataStore.getState().visualRuleStateOverrides;
+    };
+
+    expect(host({ [field.id]: 3 })).toEqual({});
+    expect(host({ [field.id]: 4 })[layer.id]).toMatchObject({ properties: { fill: '#00ff00' } });
+    expect(host(null)).toEqual({});
+  });
+
   it('simulates an event rule on another layer and resets the simulation', () => {
     const button = createRectangleLayer();
     const panel = createRectangleLayer();

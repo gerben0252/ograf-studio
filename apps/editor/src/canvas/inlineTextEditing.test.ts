@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { createFieldDefinition, createTextLayer } from '@ograf-editor/scene-model';
+import { useTestDataStore } from '../state/testDataStore';
 import { inlineTextEditTarget } from './inlineTextEditing';
 
 describe('inline text editing target', () => {
@@ -17,6 +18,17 @@ describe('inline text editing target', () => {
       fieldId: field.id,
       label: 'Headline',
     });
+  });
+
+  it('leaves a text alone while the host sends its value', () => {
+    const layer = createTextLayer(),
+      field = createFieldDefinition('text', { key: 'headline' });
+    layer.bindings = [{ fieldId: field.id, targetProperty: 'content' }];
+    useTestDataStore.getState().setHostValues({ [field.id]: 'live' });
+    expect(inlineTextEditTarget(layer, [field])).toBeNull();
+    expect(inlineTextEditTarget(createTextLayer(), [field])).toEqual({ type: 'authored' });
+    useTestDataStore.getState().setHostValues(null);
+    expect(inlineTextEditTarget(layer, [field])).toMatchObject({ type: 'bound' });
   });
 
   it('keeps nested and mapped text bindings editable', () => {

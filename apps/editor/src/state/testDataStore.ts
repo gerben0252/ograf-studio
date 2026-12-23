@@ -227,6 +227,13 @@ export const useTestDataStore = create<TestDataState>((set) => ({
     set((state) => {
       // The host's values are the on-air data: what they leave out does not show a default.
       for (const value of Object.values(hostValues ?? {})) wholePreviewValue(value);
+      // As with load() on air, the first values are no change for rules to fire on. Nor is clearing.
+      if (!hostValues || !state.hostValues)
+        return {
+          hostValues,
+          values: merge(state.userValues, hostValues),
+          visualRuleStateOverrides: {},
+        };
       return {
         hostValues,
         ...withUserValues({ ...state, hostValues }, state.userValues, layers, fields),
